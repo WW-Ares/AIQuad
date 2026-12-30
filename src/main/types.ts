@@ -83,6 +83,13 @@ export interface AppConfig {
   alwaysOnTop: boolean
   hibernateBackground: boolean
   /**
+   * 后台分格是否保持活跃（不节流）。
+   * true = 保留 Chrome 的 disable-backgrounding/disable-throttling 参数，
+   *        后台 AI 回答继续跑，但隐藏/收起时更耗 CPU/电；
+   * false = 允许 Chrome 对隐藏/收起的分格节流，省 CPU/电，后台回答可能变慢。
+   */
+  keepBackgroundActive: boolean
+  /**
    * 是否清理"当前布局用不到"的分格。
    *
    * 从 4 格切回 1 格时，多出来的三个窗口只是**藏起来**：页面照跑、内存照占

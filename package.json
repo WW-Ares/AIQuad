@@ -23,6 +23,9 @@
   ],
   "scripts": {
     "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test tests/profile-safety.test.js tests/config-defaults.test.js tests/win32-processes.test.js tests/diagnostics.test.js",
+    "metrics": "node scripts/shell-metrics.js",
     "start": "npm run build && electron .",
     "dev": "electron .",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
@@ -44,6 +47,7 @@
     "typescript": "~7.0.2"
   },
   "build": {
+    "compression": "maximum",
     "appId": "com.aiquad.app",
     "productName": "AIQuad",
     "directories": {

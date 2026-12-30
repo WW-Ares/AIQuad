@@ -224,6 +224,7 @@ function fill() {
   $('opt-startup-wait').checked = cfg.startupWaitNetwork !== false
   $('startup-wait-sec').value = String(cfg.startupWaitMaxSec || 60)
   $('opt-hibernate').checked = !!cfg.hibernateBackground
+  $('opt-bg-active').checked = cfg.keepBackgroundActive !== false
 
   // 代理
   $('proxy-mode').value = cfg.proxy.mode
@@ -379,6 +380,25 @@ function bindUpdate() {
   })
   window.aiquad.on('update-status', renderUpdate)
   window.aiquad.getUpdateState().then(renderUpdate).catch(() => {})
+}
+
+function bindDiagnostics() {
+  const btn = $('btn-copy-diag')
+  if (!btn) return
+  btn.addEventListener('click', async () => {
+    btn.disabled = true
+    try {
+      const d = await window.aiquad.getDiagnostics()
+      await window.aiquad.copyText(d?.text || JSON.stringify(d, null, 2))
+      $('diag-status').textContent = '已复制'
+    }
+    catch {
+      $('diag-status').textContent = '复制失败'
+    }
+    finally {
+      btn.disabled = false
+    }
+  })
 }
 
 /**
@@ -783,6 +803,7 @@ function collect() {
   cfg.startupWaitNetwork = $('opt-startup-wait').checked
   cfg.startupWaitMaxSec = Number($('startup-wait-sec').value) || 60
   cfg.hibernateBackground = $('opt-hibernate').checked
+  cfg.keepBackgroundActive = $('opt-bg-active').checked
   cfg.paneCleanup = $('opt-cleanup').checked
   cfg.paneCleanupDelayMin = Math.min(120, Math.max(1, Number($('cleanup-min').value) || 10))
   return cfg
@@ -940,6 +961,7 @@ async function init() {
   bindRatioPresets()
 
   bindUpdate()
+  bindDiagnostics()
 
   // 位置 / 宽度比例改动后立即预览效果
   for (const r of document.querySelectorAll('input[name="position"]')) {
@@ -959,7 +981,7 @@ async function init() {
 function bindAutoSave() {
   const instant = ['proxy-mode', 'proxy-type', 'browser-pref', 'window-mode', 'opt-shared', 'startup-delay-sec', 'startup-wait-sec']
   const text = ['proxy-host', 'proxy-port', 'proxy-bypass', 'browser-path', 'cleanup-min']
-  const toggles = ['opt-ontop', 'opt-autostart', 'opt-hide-tray', 'opt-hibernate', 'opt-cleanup', 'opt-startup-wait']
+  const toggles = ['opt-ontop', 'opt-autostart', 'opt-hide-tray', 'opt-hibernate', 'opt-bg-active', 'opt-cleanup', 'opt-startup-wait']
 
   for (const id of instant) {
     document.getElementById(id)?.addEventListener('change', () => scheduleSave(0))

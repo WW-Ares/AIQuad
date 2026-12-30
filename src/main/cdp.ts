@@ -452,6 +452,22 @@ export class CdpSession {
     catch {}
   }
 
+  /**
+   * 共享会话下冻结/唤醒单个分格页面（后台分格休眠）。
+   * 共享会话的多个分格属于同一个 Chrome 进程，不能 NtSuspendProcess，
+   * 否则会把所有分格一起冻住；这里只冻结目标 page 的 JS 生命周期。
+   */
+  async setWebLifecycleState(state: 'frozen' | 'active'): Promise<boolean> {
+    if (this.closed || !this.ws) return false
+    try {
+      await this.send('Page.setWebLifecycleState', { state }, 4000)
+      return true
+    }
+    catch {
+      return false
+    }
+  }
+
   async bringToFront() {
     try {
       await this.send('Page.bringToFront')

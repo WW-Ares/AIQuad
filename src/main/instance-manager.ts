@@ -7,6 +7,15 @@ import type { BrowserInfo } from './browser-detect'
 import { CdpSession, listPageTargets, siteHostsFromUrls, type CdpTarget } from './cdp'
 import { buildBypassArg, buildProxyServerArg, proxyForAi } from './proxy'
 import * as w32 from './win32'
+import {
+  commandLineUserDataDir,
+  hasOsCrypt,
+  mergeLocalState,
+  mergePreferences,
+  readJsonObject,
+  samePath,
+  writeJsonAtomic,
+} from './profile-safety'
 
 export type InstanceStatus = 'idle' | 'starting' | 'ready' | 'failed' | 'suspended'
 
@@ -120,6 +129,10 @@ export interface ManagedInstance {
   holes?: Array<{ left: number, top: number, right: number, bottom: number }>
   /** 当前是否已处于显示状态，避免反复 ShowWindow 造成闪烁 */
   shown?: boolean
+  /** 休眠方式：独立档案挂起整个进程；共享会话只冻结本格 page */
+  suspendMode?: 'process' | 'page'
+  /** 防止“刚 freeze 就被 resume”的异步竞态 */
+  suspendSeq?: number
 }
 
 interface SharedBrowser {
@@ -484,6 +497,8 @@ export class InstanceManager {
       if (inst.regionBox) this.setShown(inst, true, deferZOrder)
       else this.positionWindow(inst, true)
     }
+    // 收起期间 30ms 看门狗不做几何核对；展开时立即补跑一轮，别等下一拍
+    this.verifyGeometry()
   }
 
   /**
@@ -638,7 +653,9 @@ export class InstanceManager {
       const beforeWindows = new Set(w32.listBrowserWindows().map((w) => w.hwnd))
 
       // 浏览器没在跑时才动档案：清掉过期端口文件、压制首启 UI、修正上次强杀留下的 Crashed 标记
-      if (!live) this.prepareProfile(profileDir)
+      if (!live && !this.prepareProfile(profileDir)) {
+        console.warn(`[instance] ${paneId} 启动前档案未改写（正在使用或解析失败），直接继续启动`)
+      }
 
       let exitCode: number | null = null
       // 记下 spawn 时刻：独立档案模式下用它排除"用户自己早就开着的浏览器窗口"（见 claimsAsOwnBrowser）
@@ -744,9 +761,6 @@ export class InstanceManager {
       '--disable-features=Translate,TranslateUI,OptimizationHints,MediaRouter,ChromeWhatsNewUI',
       '--disable-session-crashed-bubble',
       '--hide-crash-restore-bubble',
-      '--disable-backgrounding-occluded-windows',
-      '--disable-renderer-backgrounding',
-      '--disable-background-timer-throttling',
       // 关掉后台网络（含 Google Update 检查）与组件更新，
       // 否则自定义档案下 Chrome 会弹"无法更新"对话框；
       // 同时抑制各类错误对话框，避免误弹窗被当成浏览器主窗口
@@ -770,6 +784,16 @@ export class InstanceManager {
       '--disable-blink-features=AutomationControlled',
       '--test-type',
     ]
+
+    // 后台活跃模式：保留旧行为，后台/隐藏分格里的 AI 回答继续跑。
+    // 关闭后让 Chrome 自己节流隐藏分格，省 CPU/电（后台回答可能变慢）。
+    if (cfg.keepBackgroundActive !== false) {
+      args.push(
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        '--disable-background-timer-throttling',
+      )
+    }
 
     if (windowMode === 'app') {
       // 应用窗口：无浏览器工具栏，但 display-mode 会变成 standalone，
@@ -880,8 +904,19 @@ export class InstanceManager {
     })
   }
 
-  private prepareProfile(dir: string) {
+  private prepareProfile(dir: string): boolean {
     try {
+      /**
+       * 先确认没有另一个浏览器进程正在使用这个档案。
+       * AIQuad 崩溃/重启后 `this.shared` 是空的，但上一轮 Chrome 可能还活着；
+       * 这时再改 Local State/Preferences 会跟 Chrome 抢写，甚至把 os_crypt 写坏。
+       */
+      const users = this.browserPidsUsingProfile(dir)
+      if (users.length) {
+        console.warn(`[instance] 档案正在被另一个浏览器进程使用（pid ${users.slice(0, 6).join(', ')}），跳过 Local State/Preferences 改写`)
+        return false
+      }
+
       // 上一次运行留下的调试端口文件必须清掉，否则会读到过期端口
       try {
         fs.rmSync(path.join(dir, 'DevToolsActivePort'), { force: true })
@@ -889,27 +924,15 @@ export class InstanceManager {
       catch {}
 
       const prefFile = path.join(dir, 'Default', 'Preferences')
-      let prefs: any = {}
-      if (fs.existsSync(prefFile)) {
-        try {
-          prefs = JSON.parse(fs.readFileSync(prefFile, 'utf8')) || {}
-        }
-        catch {
-          prefs = {}
-        }
+      const prefRead = readJsonObject(prefFile)
+      if (prefRead.exists && !prefRead.ok) {
+        // ⚠️ 解析失败绝不覆盖写回：保留现场，让 Chrome 自己恢复/诊断
+        console.warn('[instance] Preferences 解析失败，保留原文件不改写：', prefRead.error)
       }
-
-      // 翻译必须关：英文站点会弹出"翻译此页？"气泡，
-      // 它是**独立的原生顶层窗口**，会浮在分格甚至相邻分格之上
-      prefs.translate = { ...(prefs.translate || {}), enabled: false }
-      // 已看过欢迎页：压掉首启的"定制你的 Chrome / 登录以同步"引导
-      prefs.browser = { ...(prefs.browser || {}), has_seen_welcome_page: true, check_default_browser: false }
-      prefs.distribution = { ...(prefs.distribution || {}), skip_first_run_ui: true, make_chrome_default: false }
-      // 上次被强杀会留下 Crashed，导致本次启动弹"恢复页面"
-      prefs.profile = { ...(prefs.profile || {}), exit_type: 'Normal', exited_cleanly: true }
-
-      fs.mkdirSync(path.dirname(prefFile), { recursive: true })
-      fs.writeFileSync(prefFile, JSON.stringify(prefs), 'utf8')
+      else {
+        const prefs = prefRead.value || {}
+        writeJsonAtomic(prefFile, mergePreferences(prefs))
+      }
 
       // ── Local State：Chrome 升级后"重新让你选账号登录"的根因 ──
       //
@@ -919,39 +942,52 @@ export class InstanceManager {
       // `browser.first_run_finished: true`，我们这份两条都没有）。
       // Chrome 版本一升，缺这些标记就会**重新**弹首启引导 /
       // "谁在使用 Chrome"档案选择器 —— 实测升级到 153 后必现。
+      //
+      // ⚠️ 这个文件里还有 os_crypt（Cookie 加密密钥）。只补我们的字段，
+      // 未知字段和 os_crypt 必须原样保留；解析失败绝不能拿 {} 覆盖。
       const stateFile = path.join(dir, 'Local State')
-      let state: any = {}
-      if (fs.existsSync(stateFile)) {
-        try {
-          state = JSON.parse(fs.readFileSync(stateFile, 'utf8')) || {}
-        }
-        catch {
-          state = {}
-        }
+      const stateRead = readJsonObject(stateFile)
+      const hasCookies = fs.existsSync(path.join(dir, 'Default', 'Network', 'Cookies'))
+      if (stateRead.exists && !stateRead.ok) {
+        console.warn('[instance] Local State 解析失败，保留原文件不改写（避免 Cookie 解密密钥被清）：', stateRead.error)
       }
-      const order = state.profile?.profiles_order
-      state.profile = {
-        ...(state.profile || {}),
-        last_used: 'Default',
-        // 只认 Default 一个档案，避免启动时弹"谁在使用 Chrome"选择器
-        profiles_order: Array.isArray(order) && order.length ? order : ['Default'],
-        picker_shown: true,
+      else if (stateRead.exists && !hasOsCrypt(stateRead.value) && hasCookies) {
+        // 已有 Cookies 却缺 os_crypt：可能是损坏/旧版本；不要补写，免得让 Chrome 生成新密钥
+        console.warn('[instance] Local State 缺少 os_crypt 但档案里已有 Cookies，保留原文件不改写')
       }
-      state.browser = {
-        ...(state.browser || {}),
-        has_seen_welcome_page: true,
-        first_run_finished: true,
+      else {
+        const state = stateRead.value || {}
+        writeJsonAtomic(stateFile, mergeLocalState(state))
       }
-      state.distribution = { ...(state.distribution || {}), skip_first_run_ui: true }
-      fs.writeFileSync(stateFile, JSON.stringify(state), 'utf8')
 
       // "First Run" 哨兵：Chrome 靠它判断是否仍处于首次运行，缺了它首启 UI 会反复冒出来
       const sentinel = path.join(dir, 'First Run')
       if (!fs.existsSync(sentinel)) fs.writeFileSync(sentinel, '', 'utf8')
+      return true
     }
     catch (e) {
       console.warn('[instance] prepareProfile failed', e)
+      return false
     }
+  }
+
+  /** 找出命令行里带本档案目录的 Chrome/Edge 进程（可能是上一轮留下的孤儿） */
+  private browserPidsUsingProfile(dir: string): number[] {
+    const out: number[] = []
+    const knownBase = path.basename(this.opts.browser.exePath || '').toLowerCase()
+    try {
+      for (const p of w32.listProcesses()) {
+        if (!p.pid || p.pid === process.pid) continue
+        const base = p.exe.toLowerCase()
+        if (base !== 'chrome.exe' && base !== 'msedge.exe' && base !== knownBase) continue
+        const cl = w32.processCommandLine(p.pid)
+        if (!cl || /--type=/i.test(cl)) continue
+        const udd = commandLineUserDataDir(cl)
+        if (udd && samePath(udd, dir)) out.push(p.pid)
+      }
+    }
+    catch {}
+    return out
   }
 
   private readDevToolsPort(dir: string): number | null {
@@ -1678,6 +1714,10 @@ export class InstanceManager {
       this.verifyLinkHooks()
     }
 
+    // 面板收起时原生窗口都已隐藏，没有必要每 30ms 做几何/层级核对；
+    // 上面的链接拦截器自愈仍按 3 秒节拍保留。展开时 setSuppressed(false) 会立即补一轮。
+    if (this.suppressed) return
+
     /**
      * ④ 层级：有没有自家窗口跑到面板上面去了。
      *
@@ -2310,38 +2350,85 @@ export class InstanceManager {
   }
   suspend(paneId: string) {
     const inst = this.instances.get(paneId)
-    if (!inst) return
+    if (!inst || inst.status === 'suspended') return
+    const seq = (inst.suspendSeq = (inst.suspendSeq || 0) + 1)
     /**
-     * 冻不了的情况（共享会话 / 还没起来 / 拿不到进程）一律降级为"隐藏窗口"。
-     * 这里不能只是 return：切布局时 syncInstances 靠它把不再显示的分格收起来，
-     * 一旦什么都不做，浏览器窗口就留在屏幕上变成孤儿窗口。
+     * 共享会话下所有分格在同一个 Chrome 进程里，不能 NtSuspendProcess（会把
+     * 所有分格一起冻住）。改为隐藏窗口 + 用 CDP 只冻结这个 page 的生命周期；
+     * 页面级冻结失败时保持隐藏即可，下次 syncInstances 会再试。
      */
-    if (inst.shared || !inst.pid || inst.status !== 'ready') {
+    if (inst.shared) {
+      this.hide(paneId)
+      if (inst.cdp && inst.status === 'ready') {
+        inst.suspendMode = 'page'
+        this.emit(inst, 'suspended')
+        void inst.cdp.setWebLifecycleState('frozen').then((ok) => {
+          if (inst.suspendSeq !== seq) {
+            if (ok) void inst.cdp?.setWebLifecycleState('active')
+            return
+          }
+          if (!ok) {
+            inst.suspendMode = undefined
+            if (inst.status === 'suspended') this.emit(inst, 'ready')
+          }
+        }).catch(() => {
+          if (inst.suspendSeq === seq) {
+            inst.suspendMode = undefined
+            if (inst.status === 'suspended') this.emit(inst, 'ready')
+          }
+        })
+      }
+      return
+    }
+    // 独立档案：每个分格一个浏览器进程，可以直接挂起进程
+    if (!inst.pid || inst.status !== 'ready') {
       this.hide(paneId)
       return
     }
-    // 共享会话下所有分格在同一个浏览器进程里，挂起进程会把所有分格一起冻住
-    if (w32.suspendProcess(inst.pid)) this.emit(inst, 'suspended')
+    if (w32.suspendProcess(inst.pid)) {
+      inst.suspendMode = 'process'
+      this.emit(inst, 'suspended')
+    }
     else this.hide(paneId)
   }
 
   resume(paneId: string) {
     const inst = this.instances.get(paneId)
-    if (!inst?.pid || inst.status !== 'suspended') return
-    if (w32.resumeProcess(inst.pid)) this.emit(inst, 'ready')
+    if (!inst || inst.status !== 'suspended') return
+    inst.suspendSeq = (inst.suspendSeq || 0) + 1
+    if (inst.suspendMode === 'page') {
+      inst.suspendMode = undefined
+      this.emit(inst, 'ready')
+      void inst.cdp?.setWebLifecycleState('active')
+      return
+    }
+    if (inst.pid && w32.resumeProcess(inst.pid)) {
+      inst.suspendMode = undefined
+      this.emit(inst, 'ready')
+    }
   }
 
   /**
-   * 把所有处于"休眠"（进程被挂起）的实例解冻。
+   * 把所有处于"休眠"的实例解冻。
    *
    * 退出前必须做一次：挂起的进程收不到 `WM_CLOSE`，窗口不会自己走退出流程，
    * 只能等兜底超时强杀，档案里的登录态就有写不完整的风险。见 killAll 的注释。
    */
   resumeAll() {
     for (const inst of this.instances.values()) {
-      if (inst.status !== 'suspended' || !inst.pid) continue
+      if (inst.status !== 'suspended') continue
+      inst.suspendSeq = (inst.suspendSeq || 0) + 1
+      if (inst.suspendMode === 'page') {
+        inst.suspendMode = undefined
+        void inst.cdp?.setWebLifecycleState('active')
+        this.emit(inst, 'ready')
+        continue
+      }
       // 解冻只是让进程能处理消息，不改"这一格该不该显示"
-      if (w32.resumeProcess(inst.pid)) this.emit(inst, 'ready')
+      if (inst.pid && w32.resumeProcess(inst.pid)) {
+        inst.suspendMode = undefined
+        this.emit(inst, 'ready')
+      }
     }
   }
 
@@ -2404,16 +2491,21 @@ export class InstanceManager {
   kill(paneId: string, remove = true) {
     const inst = this.instances.get(paneId)
     if (!inst) return
+    if (inst.suspendMode === 'page') void inst.cdp?.setWebLifecycleState('active')
     try {
       inst.cdp?.close()
     }
     catch {}
     this.releaseWindow(inst)
     if (!inst.shared && inst.pid) {
-      try {
-        process.kill(inst.pid)
-      }
-      catch {}
+      // 先让 WM_CLOSE 走优雅退出；只有确实卡死时才兜底强杀，避免刚写下的 Cookie 丢盘
+      const pid = inst.pid
+      const t = setTimeout(() => {
+        if (!pidAlive(pid)) return
+        console.warn(`[instance] ${paneId} 关闭窗口后 2.5s 仍未退出，兜底结束 pid=${pid}`)
+        try { process.kill(pid) } catch {}
+      }, 2500)
+      t.unref?.()
     }
     if (remove) this.instances.delete(paneId)
   }
@@ -2450,19 +2542,25 @@ export class InstanceManager {
    * 换代理 / 换浏览器 / 切换共享会话这些改启动参数的场景必须用它：
    * 新旧进程抢同一个档案会弹"个人资料正在使用中"。
    */
-  async shutdownAll(timeoutMs = 6000) {
+  async shutdownAll(timeoutMs = 8000) {
     const pids: number[] = []
     if (this.shared) pids.push(this.shared.pid)
     for (const inst of this.instances.values()) {
       if (!inst.shared && inst.pid) pids.push(inst.pid)
     }
+    const unique = [...new Set(pids.filter((p) => p > 0))]
     this.killAll()
+    if (!unique.length) return
     const start = Date.now()
     while (Date.now() - start < timeoutMs) {
-      if (pids.every((p) => !pidAlive(p))) return
+      if (unique.every((p) => !pidAlive(p))) {
+        console.log(`[instance] 浏览器已优雅退出（${Date.now() - start}ms）`)
+        return
+      }
       await sleep(150)
     }
-    for (const p of pids) {
+    console.warn(`[instance] 浏览器 ${unique.length} 个进程在 ${timeoutMs}ms 内未退出，进入强杀兜底`)
+    for (const p of unique) {
       try {
         process.kill(p)
       }
@@ -2476,5 +2574,10 @@ export class InstanceManager {
     return this.opts.config().sharedSession !== false
       ? path.join(this.opts.profilesRoot, SHARED_DIR_NAME)
       : null
+  }
+
+  /** 供诊断页只读查询：当前有哪些浏览器进程占用某个档案目录 */
+  profileBrowserPids(dir: string): number[] {
+    return this.browserPidsUsingProfile(dir)
   }
 }

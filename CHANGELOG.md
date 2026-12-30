@@ -24,6 +24,32 @@ boilerplate 里维护）。
 取材：`node scripts/release-notes.js --since auto`（把区间内的旧条目原样倒到 `build/release-draft-<版本>.md`），
 合并写回本条目后再 `node scripts/release-notes.js <版本>` 生成发布页说明。
 
+## [0.4.18] - 2026-12-30
+
+**许可证改为 GPL-2.0，补齐 Profile/登录态与关机落盘可靠性，并增加后台分格休眠/节流与诊断能力。**
+
+### 许可证与文档
+
+- 项目许可证由 MIT 改为 **GPL-2.0**；`LICENSE`、`package.json`、`docs/release-boilerplate.md` 与设置页“关于”文案同步更新。
+- 重写 README，补充项目定位、功能、安装/使用与开源说明；作者署名补充 Codex 与 AI 协作。
+
+### Profile 与登录态可靠性
+
+- `Local State` / `Preferences` 改为安全读取与原子写入；解析失败时不再用空对象覆盖，保留 `os_crypt` 与未知字段，避免 Cookie 解密密钥被清后所有站点掉登录。
+- 启动前检测是否有 Chrome/Edge 正占用同一浏览器档案，避免 AIQuad 重启时与残留浏览器抢写 Profile。
+- 增加 Windows 关机/注销处理：`query-session-end` 时解冻后台分格，`session-end` 时补发 `WM_CLOSE`；退出等待延长到 8 秒，独立档案模式不再在 `WM_CLOSE` 后立刻强杀，降低刚登录写下的 Cookie 丢失风险。
+
+### 后台分格、性能与诊断
+
+- 共享登录态下“后台分格休眠”现在通过 CDP 冻结单个页面，不再只是隐藏；真正释放内存仍由“闲置分格自动清理”负责。
+- 新增“后台分格保持活跃”开关（默认开启，保持旧行为）；关闭后允许 Chrome 对隐藏/收起分格节流，降低 CPU/耗电。
+- 面板收起时暂停 30ms 几何核对，隐藏时开启面板后台节流；展开时立即恢复检查。
+- 设置页新增“复制诊断信息”，可复制版本、浏览器、档案目录、`Local State`/`os_crypt` 健康状态、Cookies 大小与占用 PID（不包含 Cookie 值或对话内容）。
+- 新增单元测试与 Windows CI；打包脚本 `shot-packaged.js` 改为隔离 `--user-data-dir`，不再触碰真实 `%APPDATA%\aiquad\profiles`；新增外壳/内存基线脚本 `npm run metrics`。
+- 安装包启用 electron-builder 最大压缩；自动更新与产物格式保持不变。
+
+---
+
 ## [0.4.17] - 2026-11-16
 
 **修“其他全屏程序占前台时 AIQuad 被压下去、空框架、闪烁与 koffi 崩溃”。**

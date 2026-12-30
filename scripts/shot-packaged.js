@@ -16,9 +16,10 @@ const projectRoot = path.join(__dirname, '..')
 const packagedExe = path.join(projectRoot, 'build', 'win-unpacked', 'AIQuad.exe')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-// 本应用的浏览器档案根目录：用来精确结束"自己拉起来的"Chrome/Edge，
-// 而不是无差别 taskkill 掉用户自己开着的浏览器。
-const appProfilesRoot = path.join(process.env.APPDATA || '', 'aiquad', 'profiles')
+// 被测实例使用隔离的 userData，绝不碰用户真实的 %APPDATA%\aiquad\profiles。
+// 这样即使用户正开着 AIQuad，本脚本的清理也只命中隔离档案。
+let isolatedUserData = ''
+let appProfilesRoot = ''
 
 /**
  * 收尾：杀被测应用进程树 + 只清本应用名下的浏览器（不碰用户自己的 Chrome）。
@@ -26,8 +27,8 @@ const appProfilesRoot = path.join(process.env.APPDATA || '', 'aiquad', 'profiles
  * ⚠️ 原来这里传的是 `['AIQuad.exe']`（**按映像名全量强杀**）—— 那会把用户自己正开着的
  * 那份 AIQuad 一起杀掉：面板、分格、未保存的东西全没了。被测实例由 `killTree` 连子进程
  * 一起收走，**不需要**按名兜底。别再改回去。
- * ⚠️ `killBrowsersUnder` 用的是真实 `%APPDATA%\aiquad\profiles`，用户开着实例时也会命中它，
- * 所以**跑本脚本前请先退出自己开着的 AIQuad**（否则它的分格窗口会被清掉）。
+ * 现在使用隔离的 `--user-data-dir`：`killBrowsersUnder` 只清 `.tmp/ud-shot-packaged-<pid>/profiles`，
+ * 不会碰用户真实的 `%APPDATA%\aiquad\profiles`。
  */
 function cleanup(pid) {
   cleanupRun(pid)
@@ -56,14 +57,10 @@ Write-Output "saved $($vs.Width)x$($vs.Height) -> OUTPATH"
 `
 
 /**
- * 桌面里已经有没有别的 AIQuad 在跑（用户自己开的那份）。
+ * 桌面里是否还有别的 AIQuad 在跑（用户自己开的那份）。
  *
- * ⚠️ 这个前置检查是事故换来的，别删（2026-11-11）：本脚本收尾走 `killBrowsersUnder`，
- * 判据是"命令行带 `%APPDATA%\aiquad\profiles`" —— 用户自己那份实例的分格窗口**同样命中**。
- * 那天发版前跑本脚本，把用户正开着的分格浏览器进程连锅端了：面板还在，但那一格里的网页没了，
- * 看起来就像"新版本只有框架、没有网页"的严重 bug。日志里表现为
- * `p1 链接拦截器会话断了，但没找到可接的页面目标` 每 3 秒刷一条。
- * 被测实例用的是真实 userData，没法从档案路径上区分你我 —— 只能要求先退出。
+ * 现在被测实例使用独立 `--user-data-dir`，清理只命中隔离档案，不会误杀用户实例；
+ * 这里只保留提示，提醒截图/几何检查可能被其它窗口干扰。
  */
 function runningAppPids() {
   try {
@@ -82,19 +79,42 @@ async function main() {
   }
   const busy = runningAppPids()
   if (busy.length) {
-    console.error(`❌ 已经有 AIQuad 在运行（pid ${busy.join(', ')}），拒绝执行。`)
-    console.error('   本脚本收尾会清掉 %APPDATA%\\aiquad\\profiles 下的所有浏览器进程,')
-    console.error('   那正是你正在用的分格窗口 —— 会表现成"面板在、网页没了"。')
-    console.error('   请先退出 AIQuad（托盘 → 退出），再重新跑本脚本。')
-    process.exit(4)
+    console.warn(`⚠️ 检测到其它 AIQuad 在运行（pid ${busy.join(', ')}）；本脚本使用隔离 userData，不会触碰它们。`)
   }
   fs.mkdirSync(path.join(projectRoot, '.tmp'), { recursive: true })
+
+  // 每次运行一个独立的 userData + 4 格测试配置：不读写用户真实档案，
+  // 也不依赖用户当前是否开着 AIQuad（单实例锁按 userData 路径隔离）。
+  isolatedUserData = path.join(projectRoot, '.tmp', `ud-shot-packaged-${process.pid}`)
+  appProfilesRoot = path.join(isolatedUserData, 'profiles')
+  fs.mkdirSync(isolatedUserData, { recursive: true })
+  fs.writeFileSync(path.join(isolatedUserData, 'config.json'), JSON.stringify({
+    version: 8,
+    layout: '4',
+    panes: [
+      { id: 'p1', aiId: 'deepseek' },
+      { id: 'p2', aiId: 'chatgpt' },
+      { id: 'p3', aiId: 'gemini' },
+      { id: 'p4', aiId: 'doubao' },
+    ],
+    sharedSession: true,
+    windowMode: 'standard',
+    startupWaitNetwork: false,
+    startupDelaySec: 0,
+    paneCleanup: false,
+    cacheCleanup: 'off',
+    autoStart: false,
+  }, null, 2), 'utf8')
 
   // 故意不设任何 AIQUAD_* 降级开关：走用户真实路径。
   // 本机 GPU 进程不可用，靠应用自身的"启动自愈"（startup-state.json）自动降级。
   const env = { ...process.env, ELECTRON_ENABLE_LOGGING: '1' }
   delete env.ELECTRON_RUN_AS_NODE
-  const child = spawn(packagedExe, ['--remote-debugging-port=9229', ...scaleArgs], {
+  const child = spawn(packagedExe, [
+    '--remote-debugging-port=9229',
+    ...scaleArgs,
+    `--user-data-dir=${isolatedUserData}`,
+  ], {
     cwd: path.dirname(packagedExe), env, stdio: ['ignore', 'pipe', 'pipe'],
   })
   let log = ''
@@ -174,12 +194,11 @@ async function main() {
 
   const uniq = []
   try {
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command',
-      'Get-Process chrome -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id'], { encoding: 'utf8' })
-    const pids = out.split(/\r?\n/).map((s) => Number(s.trim())).filter(Boolean)
+    // 只认隔离档案下的浏览器进程，绝不把用户自己的 Chrome 算进分格窗口
+    const pids = new Set(browserPidsUnder(appProfilesRoot))
     const seen = new Set()
     for (const w of w32.listBrowserWindows()) {
-      if (!pids.includes(w.pid) || seen.has(w.hwnd)) continue
+      if (!pids.has(w.pid) || seen.has(w.hwnd)) continue
       seen.add(w.hwnd)
       uniq.push(w)
     }

@@ -89,6 +89,7 @@ export function defaultConfig(): AppConfig {
     sharedSession: true,
     alwaysOnTop: true,
     hibernateBackground: false,
+    keepBackgroundActive: true,
     // 用不到的分格先藏着，闲置 10 分钟就真的关掉（页面才是内存大头）
     paneCleanup: true,
     paneCleanupDelayMin: 10,
@@ -212,6 +213,8 @@ export class ConfigStore {
     if (this.data.windowMode !== 'app' && this.data.windowMode !== 'standard') this.data.windowMode = 'standard'
     // 登录态共享默认开启：旧配置没有这个字段时按开启处理（这是 v0.4 的主行为）
     this.data.sharedSession = this.data.sharedSession !== false
+    // 后台活跃默认开启：保持旧行为，后台 AI 回答不被 Chrome 节流；关闭后省 CPU/电
+    this.data.keepBackgroundActive = this.data.keepBackgroundActive !== false
 
     // 用户可以删掉全部 AI（早期版本允许），那样每个分格都取不到 AI、整块面板变空。
     // 兜底恢复内置清单，宁可"删不掉最后一个"也不能让面板没法用。

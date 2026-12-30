@@ -1,10 +1,10 @@
 /**
- * 验证 AI 网址迁移（CONFIG_VERSION 5 → 6）。
+ * 验证 AI 网址迁移（老配置 5 → 当前 CONFIG_VERSION）。
  *
  * 要验证的核心事实：`normalize()` 合并配置时是 `{...base, ...a}`，**用户值覆盖默认值**，
  * 所以光改 DEFAULT_AI 修不了老配置。必须靠迁移表把"仍是历史默认值"的那条订正过来。
  *
- *   ① 老配置仍是历史默认值  → 应被订正为 qianwen.com / 千问，并把版本写回 6
+ *   ① 老配置仍是历史默认值  → 应被订正为 qianwen.com / 千问，并把版本写回当前 CONFIG_VERSION
  *   ② 用户自己改过网址/名称  → 必须原样保留（不能强改）
  *   ③ 全新安装（无配置）    → 默认值就该是新网址
  */
@@ -12,7 +12,8 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
-const { ConfigStore } = require(path.join(__dirname, '..', 'dist', 'main', 'config.js'))
+const { ConfigStore, defaultConfig } = require(path.join(__dirname, '..', 'dist', 'main', 'config.js'))
+const CURRENT_VERSION = defaultConfig().version
 
 let fail = 0
 function assert(cond, msg) {
@@ -54,7 +55,7 @@ console.log('\n[① 老配置，qwen 仍是历史默认值]')
   assert(mem.url === 'https://www.qianwen.com/', '内存中 url 订正为 qianwen.com')
   assert(mem.name === '千问', '内存中 name 订正为「千问」')
   assert(disk.url === 'https://www.qianwen.com/', '订正结果已写回磁盘')
-  assert(diskVersion === 6, '版本号已写回 6（迁移只跑一次）')
+  assert(diskVersion === CURRENT_VERSION, `版本号已写回 ${CURRENT_VERSION}（迁移只跑一次）`)
   fs.rmSync(dir, { recursive: true, force: true })
 }
 

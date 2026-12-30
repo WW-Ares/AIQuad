@@ -194,10 +194,20 @@
             <div class="st-row">
               <span class="st-row-label">
                 <label class="st-name" for="opt-hibernate">后台分格休眠</label>
-                <i class="st-info" tabindex="0" title="当前布局用不到的分格挂起，省 CPU 不省内存；开着登录态共享时无效（同一进程只能有一个状态）">i</i>
+                <i class="st-info" tabindex="0" title="当前布局用不到的分格隐藏并冻结：独立档案挂起进程，共享会话冻结单个页面。省 CPU 不省内存；真正释放内存请配合下面的自动清理">i</i>
               </span>
               <div class="st-row-ctl">
                 <input type="checkbox" id="opt-hibernate" class="st-switch" />
+              </div>
+            </div>
+
+            <div class="st-row">
+              <span class="st-row-label">
+                <label class="st-name" for="opt-bg-active">后台分格保持活跃</label>
+                <i class="st-info" tabindex="0" title="打开时隐藏/收起的分格仍保持全速，后台 AI 回答继续跑；关闭后允许 Chrome 节流，省 CPU/电，后台回答可能变慢">i</i>
+              </span>
+              <div class="st-row-ctl">
+                <input type="checkbox" id="opt-bg-active" class="st-switch" />
               </div>
             </div>
 
@@ -457,6 +467,17 @@
               <a href="#" data-open="https://github.com/WW-Ares/WSight">WSight</a>
             </div>
             <div class="st-note st-oss" id="about-oss"></div>
+            <div class="st-row">
+              <span class="st-row-label">
+                <span class="st-name">诊断信息</span>
+                <i class="st-info" tabindex="0" title="复制版本、浏览器、档案目录与 Local State/Cookies 健康状态（不含 Cookie 值、密码或对话内容），用于排查登录态与浏览器启动问题">i</i>
+              </span>
+              <div class="st-row-ctl">
+                <span class="result" id="diag-status"></span>
+                <button type="button" class="st-btn small" id="btn-copy-diag">复制诊断信息</button>
+              </div>
+            </div>
+
             <div class="st-row">
               <span class="st-row-label">
                 <span class="st-name">版本与更新</span>

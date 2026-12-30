@@ -57,6 +57,12 @@ const GetProcessTimes = kernel32.func('GetProcessTimes', BOOL, [HANDLE, 'uint8 *
 // 读"别的进程的命令行"要下到它的 PEB 里掏（见 processCommandLine）
 const ReadProcessMemory = kernel32.func('ReadProcessMemory', BOOL, [HANDLE, 'uint64', 'uint8 *', 'uint64', 'uint64 *'])
 const NtQueryInformationProcess = ntdll.func('NtQueryInformationProcess', 'int32', [HANDLE, INT, 'uint8 *', UINT, 'uint32 *'])
+// 进程快照：用于找出正在使用同一浏览器档案的孤儿 Chrome，避免 prepareProfile 与它抢写
+const CreateToolhelp32Snapshot = kernel32.func('CreateToolhelp32Snapshot', HANDLE, [UINT, UINT])
+const Process32FirstW = kernel32.func('Process32FirstW', BOOL, [HANDLE, 'uint8 *'])
+const Process32NextW = kernel32.func('Process32NextW', BOOL, [HANDLE, 'uint8 *'])
+const TH32CS_SNAPPROCESS = 0x00000002
+const PROCESSENTRY32W_SIZE = 568
 
 /**
  * 跨进程只读查询所需的最小权限。
@@ -1041,6 +1047,42 @@ export function getWindowPid(hwnd: number | bigint): number {
   }
   catch {
     return 0
+  }
+}
+
+/**
+ * 枚举当前进程快照（pid + exe 文件名）。
+ *
+ * 只用于本应用自己的生命周期判断：找出命令行里带本应用 `--user-data-dir`
+ * 的 Chrome/Edge 进程。不要用它按名字杀进程。
+ */
+export function listProcesses(): Array<{ pid: number; exe: string }> {
+  let snap = 0
+  try {
+    snap = Number(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))
+    if (!snap) return []
+    const buf = Buffer.alloc(PROCESSENTRY32W_SIZE)
+    const out: Array<{ pid: number; exe: string }> = []
+    buf.writeUInt32LE(PROCESSENTRY32W_SIZE, 0)
+    let ok = Process32FirstW(snap, buf)
+    while (ok) {
+      const pid = buf.readUInt32LE(8)
+      let end = 44
+      while (end + 1 < 44 + 520 && buf.readUInt16LE(end) !== 0) end += 2
+      const exe = buf.toString('utf16le', 44, end)
+      if (pid) out.push({ pid, exe })
+      buf.writeUInt32LE(PROCESSENTRY32W_SIZE, 0)
+      ok = Process32NextW(snap, buf)
+    }
+    return out
+  }
+  catch {
+    return []
+  }
+  finally {
+    if (snap) {
+      try { CloseHandle(snap) } catch {}
+    }
   }
 }
 

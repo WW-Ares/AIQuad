@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { app, BrowserWindow, globalShortcut, ipcMain, Menu, Notification, screen, shell, Tray } from 'electron'
+import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, Notification, screen, shell, Tray } from 'electron'
 import { normalizeAccelerator } from './accelerator'
 import { ConfigStore } from './config'
 import { detectBrowsers, pickBrowser, type BrowserInfo } from './browser-detect'
@@ -13,6 +13,7 @@ import * as w32 from './win32'
 import type { AppConfig, LayoutId, PaneRect } from './types'
 import { AUTO_CLEAN_THRESHOLD_BYTES } from './types'
 import { installFileLog } from './log'
+import { collectDiagnostics, formatDiagnostics } from './diagnostics'
 
 let config: ConfigStore
 let manager: InstanceManager | null = null
@@ -21,6 +22,26 @@ let settingsWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let browserInfo: BrowserInfo | null = null
 let isQuitting = false
+
+/**
+ * Windows 关机/注销时，Electron 的 before-quit / will-quit 不保证触发。
+ * 这里只做两件安全的事：
+ * - query-session-end：解冻后台休眠的浏览器，让 Chrome 能自己处理系统关机消息；
+ * - session-end：补发 WM_CLOSE，尽量让浏览器走优雅退出（不 preventDefault，不拖住关机）。
+ */
+function attachWindowsSessionEnd(win: BrowserWindow) {
+  win.on('query-session-end', () => {
+    if (!manager) return
+    console.log('[shutdown] Windows query-session-end：解冻所有后台分格')
+    manager.resumeAll()
+  })
+  win.on('session-end', () => {
+    if (!manager) return
+    console.log('[shutdown] Windows session-end：关闭浏览器窗口')
+    manager.resumeAll()
+    manager.killAll()
+  })
+}
 
 /** 0.4.17 全屏覆盖模式总开关；出问题可用 AIQUAD_FULLSCREEN_GATE=0 回到旧路径 */
 const FULLSCREEN_GATE = process.env.AIQUAD_FULLSCREEN_GATE !== '0'
@@ -761,6 +782,8 @@ function createPanelWindow() {
   const panelHwnd = hwndOf(panelWindow)
   if (panelHwnd) w32.makeToolWindow(panelHwnd)
   panelWindow.loadFile(rendererFile('main.html'))
+  panelWindow.webContents.setBackgroundThrottling(true)
+  attachWindowsSessionEnd(panelWindow)
 
   panelWindow.on('resize', () => {
     syncPanelToManager()
@@ -876,6 +899,7 @@ function showPanel() {
   cancelHideSettle()
   if (!panelWindow) createPanelWindow()
   const win = panelWindow!
+  win.webContents.setBackgroundThrottling(false)
   const b = targetBounds()
   const offX = offscreenX(b)
 
@@ -1030,6 +1054,7 @@ function hidePanel() {
     cancelHideSettle()
     manager?.setSuppressed(true)
     win.hide()
+    win.webContents.setBackgroundThrottling(true)
     stopChromeGuard()
     stopFullscreenProbe()
     fullscreenMode = 'none'
@@ -1051,6 +1076,7 @@ function hidePanel() {
     if (!win || win.isDestroyed()) return
     manager?.setSuppressed(true)
     win.hide()
+    win.webContents.setBackgroundThrottling(true)
     // 面板都收起来了，巡逻没有对象了；下次呼出时再由 showPanel 拉起
     stopChromeGuard()
     stopFullscreenProbe()
@@ -1163,6 +1189,7 @@ function openSettings() {
     },
   })
   settingsWindow.loadFile(rendererFile('settings.html'))
+  attachWindowsSessionEnd(settingsWindow)
   settingsWindow.on('closed', () => {
     settingsWindow = null
   })
@@ -1743,6 +1770,36 @@ function setupIpc() {
     chrome: process.versions.chrome || '-',
   }))
 
+  ipcMain.handle('get-diagnostics', () => {
+    const root = profilesRoot(app.getPath('userData'))
+    const cfg = config.get()
+    const report = collectDiagnostics({
+      version: app.getVersion(),
+      electron: process.versions.electron || '-',
+      node: process.versions.node || '-',
+      chrome: process.versions.chrome || '-',
+      userData: app.getPath('userData'),
+      profilesRoot: root,
+      browser: browserInfo,
+      config: {
+        sharedSession: cfg.sharedSession !== false,
+        layout: cfg.layout,
+        hibernateBackground: !!cfg.hibernateBackground,
+        keepBackgroundActive: cfg.keepBackgroundActive !== false,
+        paneCleanup: cfg.paneCleanup !== false,
+        paneCleanupDelayMin: cfg.paneCleanupDelayMin,
+        cacheCleanup: cfg.cacheCleanup,
+      },
+      profilePids: (_name, dir) => manager?.profileBrowserPids(dir) ?? [],
+    })
+    return { ...report, text: formatDiagnostics(report) }
+  })
+
+  ipcMain.handle('copy-text', (_e, text: string) => {
+    clipboard.writeText(String(text || ''))
+    return true
+  })
+
   ipcMain.handle('get-cache-stats', async (): Promise<CacheStat & { cacheText: string; totalText: string }> => {
     const stat = await scanProfileCache(profilesRoot(app.getPath('userData')))
     return { ...stat, cacheText: humanSize(stat.cacheBytes), totalText: humanSize(stat.totalBytes) }
@@ -1778,6 +1835,7 @@ function setupIpc() {
       = JSON.stringify(before.proxy) !== JSON.stringify(next.proxy)
       || before.windowMode !== next.windowMode
       || before.sharedSession !== next.sharedSession
+      || before.keepBackgroundActive !== next.keepBackgroundActive
       || before.browserPreference !== next.browserPreference
       || before.customBrowserPath !== next.customBrowserPath
     if (needsRestart) {
@@ -2062,8 +2120,8 @@ app.on('will-quit', (e) => {
   e.preventDefault()
   void (async () => {
     try {
-      // 4 秒足够浏览器优雅落盘；超时就强杀，不能让退出卡死
-      await manager?.shutdownAll(4000)
+      // 给浏览器足够时间优雅落盘；超时才强杀，不能让退出卡死
+      await manager?.shutdownAll(8000)
       // 浏览器进程已经没了，此刻缓存文件才腾得出手来删。
       // "退出时清理"选的就是这条时机，删不干净的（极少数被系统占着的）下次启动还会补一刀。
       if (config?.get().cacheCleanup === 'exit') {
