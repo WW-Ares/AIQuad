@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 aiquad-core = { path = "../aiquad-core" }
+aiquad-diagnostics = { path = "../aiquad-diagnostics" }
 aiquad-win32 = { path = "../aiquad-win32" }
 serde.workspace = true
 serde_json.workspace = true

@@ -1,16 +1,16 @@
-# AIQuad Rust / Tauri 迁移计划与 M1 PoC 实测（2026-12-31）
+# AIQuad Rust / Tauri 迁移计划与 M0–M2 实测（2026-12-31）
 
-> 当前分支：`rust-migration`（基于 `0.4.19`，提交 `8b55e82`）。本文档记录 M0/M1 PoC 的实际落地情况，不改变 Electron 稳定版，也没有发版、推送或移动任何 tag。
+> 当前分支：`rust-migration`（基于 `0.4.19`）。本文档记录 M0/M1/M2 的落地与实测情况，不改变 Electron 稳定版，也没有发版、推送或移动任何 tag。
 
 ## 1. 结论先行
 
 - **技术路线保持不变**：Tauri 2 + Rust 后端 + 现有 HTML/CSS/JS 前端；AI 页面继续由真实 Chrome / Edge 承载，绝不改成 WebView2。
-- **安装包目标已达成**：NSIS 安装包 **2.50 MB**，release 单文件 `aiquad.exe` **10.46 MB**（Electron 0.4.19 Setup 约 99 MB），且已嵌入渲染页、托盘图标和设置页。
+- **安装包目标已达成**：M2 重建后的 NSIS 安装包 **2.59 MB**，release 单文件 `aiquad.exe` **10.76 MB**（Electron 0.4.19 Setup 约 99 MB），且已嵌入渲染页、托盘图标、设置页和 GPL-2.0 许可证页。
 - **空闲内存目标需要重新定义口径**：
   - 若看进程私有工作集（`WorkingSetPrivate`，最能代表真正独占的物理内存），Tauri 面板约 **85–91 MB**，低于 Electron 0.4.19 的约 **93 MB**，但差距没有数量级。
   - 若按此前报告口径直接累加 `WorkingSet64`，WebView2 会重复计算多个进程共享的 DLL 页面，Tauri 约 **373–376 MB**，Electron 约 **389 MB**，同样没有数量级下降。
   - 如果“空闲外壳 < 50–60 MB”是硬指标，WebView2 本身有固定开销，继续优化 Tauri 也很难达到，需要在阶段 2 前另行评估纯原生 UI（Slint / egui / Win32）。
-- **登录兼容性优先于外壳**：PoC 已验证能用隔离档案启动 Chrome；配置、档案保护、启动参数与 0.4.19 对齐。0.4.19 的 Windows `WM_QUERYENDSESSION` / `WM_ENDSESSION` 同步关闭浏览器链路已迁移并实测。
+- **登录兼容性优先于外壳**：隔离档案启动、配置、档案保护与启动参数与 0.4.19 对齐；M2 的几何看门狗、区域重施、CDP 自愈、GPU 降级粘性、日志诊断和 `WM_QUERYENDSESSION` / `WM_ENDSESSION` 链路均已在第二屏实测。完整记录见 [rust-m2-verification.md](rust-m2-verification.md)。
 
 ## 2. Workspace 结构
 
@@ -22,14 +22,15 @@ aiquad/
     aiquad-core/             # config.json v8、默认配置、迁移、加速键规范化
     aiquad-browser/          # Chrome/Edge 探测、档案安全、代理参数、浏览器启动/监管、CDP
     aiquad-win32/            # Win32 窗口枚举、落位、区域裁剪、原子文件写入、ShellExecute
-    aiquad-diagnostics/      # 缓存白名单扫描/清理、诊断报告
+    aiquad-diagnostics/      # 缓存白名单扫描/清理、诊断报告、文件日志
   src-tauri/
     tauri.conf.json          # Tauri 2 面板窗口、嵌入前端、GPL-2.0 元数据
     capabilities/default.json
     src/lib.rs               # Tauri 命令、状态、窗口生命周期、桥接后端
     src/shortcuts.rs         # 全局快捷键注册/探测、WM_HOTKEY 与关机消息钩子
     src/tray.rs              # 托盘图标、菜单与点击行为
-    src/startup.rs           # 启动门、系统代理、自动清理、开机自启与单实例唤醒
+    src/startup.rs           # 启动门、系统代理、自动清理、开机自启、GPU 降级与单实例唤醒
+    src/monitor.rs           # 30ms 几何/Z 序看门狗、CDP 自愈与闲置分格清理
     src/main.rs              # 入口与 --self-test
   src/renderer/
     bridge.js                # window.aiquad 的 Tauri 实现（Electron 下自动让位）
@@ -98,12 +99,12 @@ Tauri 2.11.5 发布时依赖 `tauri-runtime-wry 2.11.4`、`tauri-runtime 2.11.3`
 | 项目 | 实测 |
 |---|---:|
 | Tauri debug `aiquad.exe` | 15.97 MB |
-| Tauri release `aiquad.exe`（嵌入前端、托盘、CDP 与启动门） | **10.46 MB** |
-| Tauri NSIS Setup `AIQuad_0.4.19_x64-setup.exe` | **2.50 MB** |
+| Tauri release `aiquad.exe`（M2：看门狗、CDP 自愈、日志与启动门） | **10.76 MB** |
+| Tauri NSIS Setup `AIQuad_0.4.19_x64-setup.exe`（含 GPL-2.0 许可证页） | **2.59 MB** |
 | Electron 0.4.19 Setup（基线参考） | 约 99 MB |
 | Electron `app.asar`（基线参考） | 约 3.7 MB |
 
-`aiquad.exe` 已包含渲染资源，未带 WebView2 Runtime。NSIS 安装包使用 Tauri 默认的 `downloadBootstrapper` 模式：安装包本体 2.50 MB，目标机器缺少 WebView2 时由安装器联网下载 Evergreen bootstrapper；如果要求完全离线安装，可改为 `embedBootstrapper` 或离线运行时（体积会相应增加）。
+`aiquad.exe` 已包含渲染资源，未带 WebView2 Runtime。NSIS 安装包使用 Tauri 默认的 `downloadBootstrapper` 模式：安装包本体 2.59 MB，目标机器缺少 WebView2 时由安装器联网下载 Evergreen bootstrapper；如果要求完全离线安装，可改为 `embedBootstrapper` 或离线运行时（体积会相应增加）。
 
 ### 4.3 外壳内存（面板单独运行，浏览器页面另计）
 
@@ -120,18 +121,26 @@ Tauri 2.11.5 发布时依赖 `tauri-runtime-wry 2.11.4`、`tauri-runtime 2.11.3`
 - 设置窗口打开时会多一个 WebView2 renderer，实测外壳 `WorkingSet64` 约 506 MB、`PrivateBytes` 约 286 MB；因此不能让设置窗口常驻，只能按需打开并及时释放。
 - **结论**：Tauri PoC 在体积上是数量级胜利；在空闲内存上只有小幅改善，不是数量级胜利。若产品硬指标是“WS64 累加 < 200 MB”或“< 60 MB”，应停止把 WebView2 当作瘦身方案，转向纯原生 UI 评估。
 
-## 5. 当前缺口（进入 M2 前必须补齐）
+## 5. M2 已补齐与剩余事项
 
-1. **Win32 稳定性**：区域重施（40/120/320/800ms）、DWM 背板/边框处理、Z 序看门狗、全屏覆盖门、误认领自愈、按命令行校验档案归属。
-2. **CDP 完整行为等价**：选区聚焦、断线重连、链接拦截器周期自愈、页面生命周期冻结/恢复。
-3. **启动自愈与日志**：GPU 启动失败后的降级粘性状态、`startup-state.json`、文件日志接入诊断包。
-4. **自动更新与发布**：Tauri updater / NSIS 签名升级通道、与现有 `latest.yml` / `electron-updater` 的迁移策略。
-5. **安全与合规**：Tauri 自定义命令权限收口、GPL-2.0 许可证文件随包、升级包签名。
-6. **交互回归**：真实第二屏验证拖动、置顶、输入法、附件拖放、菜单挖洞、全屏覆盖、安装/卸载/覆盖升级。
+### 已补齐
+
+1. **Win32 稳定性**：30ms 几何看门狗、40/120/320/800ms 区域重施、DWM 背板与原生框架回潮修复、Z 序/置顶带维护、全屏覆盖抑制门、命令行档案归属校验、误认领窗口恢复（不关闭对方）。
+2. **CDP 行为等价**：输入聚焦、断线/关闭重连、3 秒节拍回读链接拦截器并原地补装、共享会话页面 `frozen/active` 生命周期冻结与恢复。
+3. **启动自愈与日志**：`startup-state.json` 粘性 GPU 降级、`AIQUAD_FORCE_GPU=1` 解除、`<userData>/logs/main.log` 2MB 轮转、诊断包含档案健康/浏览器 PID/日志尾部/启动状态。
+4. **休眠与清理**：后台分格页面冻结或进程挂起、可见时恢复、闲置分格按配置延迟关闭；退出和关机前先解除挂起再优雅关闭。
+5. **异步命令防死锁**：会等待管理器锁、做网络/文件/进程工作的 Tauri 命令改为异步；拖动路径不再阻塞主线程。
+6. **安全与合规**：Tauri capability 收口到事件监听/取消监听；`bundle.licenseFile` 指向根目录 GPL-2.0，NSIS 安装器生成许可证页。
+
+### 仍需确认/外部条件
+
+1. **自动更新通道**：Tauri updater 使用自己的清单和签名公钥，与现有 `latest.yml` / `electron-updater` 不兼容。当前分支保留更新入口占位，必须在正式切换前单独确认迁移版本和更新通道。
+2. **代码签名**：本机没有发布证书，未进行真实签名；需要在 CI/发布环境配置证书后签名。
+3. **剩余人工回归**：中文 IME 组合输入、真实附件 OLE 拖放、NSIS 安装/卸载/覆盖升级。这些项目涉及真实输入法状态或现有安装目录，未在隔离目录内强行模拟。
 ## 6. 验证命令
 
 ```powershell
-# 单元测试（36 项 Rust + 已有 Node 测试 12 项）
+# 单元测试（49 项 Rust + 已有 Node 测试 12 项）
 cargo test --workspace --locked
 npm test
 
@@ -156,11 +165,8 @@ $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--disable-gpu'
 
 ## 7. 下一步建议
 
-按顺序推进：
-
-1. Win32 稳定性：DWM 背板/边框、区域重施、Z 序/全屏看门狗、档案占用校验；
-2. CDP 聚焦、断线重连、链接钩子周期自愈；
-3. GPU 崩溃自愈（`startup-state.json`）与文件日志接入诊断页；
-4. 真实第二屏交互回归（拖动、置顶、IME、拖放、菜单挖洞、全屏）以及 NSIS 安装/卸载/覆盖升级；
-5. 自动更新、签名、GPL-2.0 许可证随包；
-6. 在 M2 完成后再次按 `WorkingSetPrivate` 与总体体验决策：继续 Tauri，或为“空闲内存再砍一个数量级”另开纯原生 UI PoC。
+1. 先确定 Tauri 更新通道（与 Electron `latest.yml` 的迁移策略）和签名证书；
+2. 在确认不会覆盖现有安装的前提下，做 NSIS 安装/卸载/覆盖升级回归；
+3. 真机人工补测中文 IME 组合输入与资源管理器拖附件；
+4. 按 `WorkingSetPrivate` 与整体体验决定：继续 Tauri，或为“空闲内存再砍一个数量级”另开纯原生 UI PoC；
+5. 得到明确“能用”确认前，不推送、不发版、不移动 `v0.4.17` / `v0.4.18` / `v0.4.19` tag。

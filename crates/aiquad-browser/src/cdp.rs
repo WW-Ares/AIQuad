@@ -16,6 +16,16 @@ use tungstenite::{Message, WebSocket};
 
 pub const EXTERNAL_LINK_TAG: &str = "[aiquad-ext-link]";
 pub const EXTERNAL_LINK_HOOK_VERSION: u32 = 2;
+pub const FOCUS_INPUT_SCRIPT: &str = r#"
+(() => {
+  const sels = ['textarea', 'div[contenteditable="true"]', '[contenteditable="true"]', 'input[type="text"]'];
+  for (const s of sels) {
+    const el = document.querySelector(s);
+    if (el) { el.focus(); return true; }
+  }
+  return false;
+})()
+"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +155,34 @@ pub fn list_page_targets(port: u16) -> Vec<CdpTarget> {
         .collect()
 }
 
+/// 选出属于某分格的页面目标：优先原 targetId，其次未占用且域名匹配的新目标。
+pub fn pick_cdp_target<'a>(
+    targets: &'a [CdpTarget],
+    preferred_id: Option<&str>,
+    before_ids: &HashSet<String>,
+    taken_by_others: &HashSet<String>,
+    want_host: &str,
+) -> Option<&'a CdpTarget> {
+    let free = |t: &&CdpTarget| !taken_by_others.contains(&t.id);
+    if let Some(id) = preferred_id {
+        if let Some(hit) = targets
+            .iter()
+            .find(|t| t.id == id && !taken_by_others.contains(&t.id))
+        {
+            return Some(hit);
+        }
+    }
+    let is_new = |t: &&CdpTarget| !before_ids.contains(&t.id);
+    let host_hit = |t: &&CdpTarget| host_of_url(&t.url) == want_host;
+    targets
+        .iter()
+        .find(|t| is_new(t) && free(t) && host_hit(t))
+        .or_else(|| targets.iter().find(|t| is_new(t) && free(t)))
+        .or_else(|| targets.iter().find(|t| is_new(t) && host_hit(t)))
+        .or_else(|| targets.iter().find(|t| is_new(t)))
+        .or_else(|| targets.iter().find(|t| host_hit(t) && free(t)))
+        .or_else(|| targets.iter().find(free))
+}
 pub fn host_of_url(url: &str) -> String {
     let Some((_, rest)) = url.split_once("://") else {
         return String::new();
@@ -321,9 +359,14 @@ impl CdpSession {
         }
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+
     pub fn install_external_link_hook(&self, site_hosts: Vec<String>) -> bool {
         let callback: LinkCallback = Arc::new(|url: String| {
             if url.starts_with("http://") || url.starts_with("https://") {
+                aiquad_diagnostics::log_info(format!("[external] 页面链接交给系统浏览器：{url}"));
                 let _ = aiquad_win32::shell_open(&url);
             }
         });
@@ -372,11 +415,11 @@ impl CdpSession {
             }
         }
         if !verified {
-            eprintln!(
+            aiquad_diagnostics::log_warn(format!(
                 "[cdp] 链接拦截器回读确认失败（registered={registered}, installed={installed}）"
-            );
+            ));
         } else if !registered {
-            eprintln!("[cdp] 链接拦截器只对当前页生效（未来导航注册失败）");
+            aiquad_diagnostics::log_warn("[cdp] 链接拦截器只对当前页生效（未来导航注册失败）");
         }
         verified
     }
@@ -396,6 +439,65 @@ impl CdpSession {
             .and_then(Value::as_bool)
     }
 
+    pub fn current_url(&self) -> Option<String> {
+        let response = self
+            .send(
+                "Runtime.evaluate",
+                json!({ "expression": "location.href", "returnByValue": true }),
+                Duration::from_secs(4),
+            )
+            .ok()?;
+        response
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    }
+
+    pub fn focus_input(&self) -> bool {
+        let Ok(response) = self.send(
+            "Runtime.evaluate",
+            json!({
+                "expression": FOCUS_INPUT_SCRIPT,
+                "returnByValue": true,
+                "userGesture": true
+            }),
+            Duration::from_secs(4),
+        ) else {
+            return false;
+        };
+        response
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_web_lifecycle_state(&self, state: &str) -> bool {
+        if !matches!(state, "frozen" | "active") {
+            return false;
+        }
+        self.send(
+            "Page.setWebLifecycleState",
+            json!({ "state": state }),
+            Duration::from_secs(4),
+        )
+        .is_ok()
+    }
+
+    pub fn bring_to_front(&self) -> bool {
+        self.send("Page.bringToFront", json!({}), Duration::from_secs(3))
+            .is_ok()
+    }
+
+    pub fn navigate(&self, url: &str) -> Result<(), String> {
+        self.send(
+            "Page.navigate",
+            json!({ "url": url }),
+            Duration::from_secs(6),
+        )
+        .map(|_| ())
+    }
     pub fn reload(&self) -> Result<(), String> {
         self.send("Page.reload", json!({}), Duration::from_secs(5))
             .map(|_| ())
@@ -534,6 +636,40 @@ mod tests {
         assert!(script.contains("const SITE_HOSTS = [\"chatgpt.com\"]"));
         assert!(script.contains(EXTERNAL_LINK_TAG));
         assert!(script.contains("window.__aiquadLinkHooked"));
+    }
+
+    #[test]
+    fn target_picker_prefers_original_then_new_host() {
+        let targets = vec![
+            CdpTarget {
+                id: "old-other".into(),
+                target_type: "page".into(),
+                url: "https://other.example/".into(),
+                title: String::new(),
+                web_socket_debugger_url: "ws://127.0.0.1:1/a".into(),
+            },
+            CdpTarget {
+                id: "new-chatgpt".into(),
+                target_type: "page".into(),
+                url: "https://chatgpt.com/".into(),
+                title: String::new(),
+                web_socket_debugger_url: "ws://127.0.0.1:1/b".into(),
+            },
+        ];
+        let before: HashSet<String> = ["old-other".to_string()].into_iter().collect();
+        let taken: HashSet<String> = HashSet::new();
+        let picked = pick_cdp_target(&targets, None, &before, &taken, "chatgpt.com").unwrap();
+        assert_eq!(picked.id, "new-chatgpt");
+        let picked_old =
+            pick_cdp_target(&targets, Some("old-other"), &before, &taken, "chatgpt.com").unwrap();
+        assert_eq!(picked_old.id, "old-other");
+    }
+
+    #[test]
+    fn focus_script_prefers_editable_controls() {
+        assert!(FOCUS_INPUT_SCRIPT.contains("textarea"));
+        assert!(FOCUS_INPUT_SCRIPT.contains("contenteditable"));
+        assert!(FOCUS_INPUT_SCRIPT.contains("el.focus()"));
     }
 
     #[test]

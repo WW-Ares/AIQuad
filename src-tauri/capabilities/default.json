@@ -1,6 +1,9 @@
 {
   "identifier": "default",
-  "description": "AIQuad Tauri PoC core permissions",
+  "description": "AIQuad Tauri 2 最小事件权限（其余能力走受控 Rust 命令）",
   "windows": ["panel", "settings"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
 }

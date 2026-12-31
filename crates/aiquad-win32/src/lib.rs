@@ -23,6 +23,12 @@ pub enum PanelHookEvent {
     Hotkey(u32),
 }
 
+#[derive(Debug, Clone)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub image_path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserWindowInfo {
     pub hwnd: isize,
@@ -74,23 +80,40 @@ mod windows_impl {
 
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::OnceLock;
+    use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT,
-        WAIT_OBJECT_0, WPARAM,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HWND,
+        INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
+    };
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+        DWMWA_SYSTEMBACKDROP_TYPE,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_OR,
+        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, GetRgnBox,
+        GetWindowRgn, MonitorFromWindow, PtInRegion, SetWindowRgn, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, RGN_DIFF, RGN_OR,
+    };
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, GetExitCodeProcess, OpenProcess, SetEvent, WaitForSingleObject,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        CreateEventW, CreateMutexW, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+        QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, ShellExecuteW};
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    use super::{BrowserWindowInfo, Insets, PanelHookEvent, Rect};
-
+    use super::{BrowserWindowInfo, Insets, PanelHookEvent, ProcessInfo, Rect};
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
     fn hwnd(raw: isize) -> HWND {
         raw as HWND
     }
@@ -333,6 +356,130 @@ mod windows_impl {
         })
     }
 
+    pub fn window_class_name(raw: isize) -> String {
+        if raw == 0 {
+            String::new()
+        } else {
+            class_name(hwnd(raw))
+        }
+    }
+
+    pub fn monitor_rect_for_window(raw: isize) -> Option<Rect> {
+        if raw == 0 {
+            return None;
+        }
+        let monitor = unsafe { MonitorFromWindow(hwnd(raw), MONITOR_DEFAULTTONEAREST) };
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO::default();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return None;
+        }
+        Some(Rect {
+            x: info.rcMonitor.left,
+            y: info.rcMonitor.top,
+            width: info.rcMonitor.right - info.rcMonitor.left,
+            height: info.rcMonitor.bottom - info.rcMonitor.top,
+        })
+    }
+
+    pub fn window_extended_frame_bounds(raw: isize) -> Option<Rect> {
+        if raw == 0 {
+            return None;
+        }
+        let mut rect = RECT::default();
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd(raw),
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&mut rect as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        };
+        (hr == 0).then(|| Rect {
+            x: rect.left,
+            y: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        })
+    }
+
+    pub fn window_region_box(raw: isize) -> Option<Rect> {
+        if raw == 0 {
+            return None;
+        }
+        let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        if region.is_null() {
+            return None;
+        }
+        let kind = unsafe { GetWindowRgn(hwnd(raw), region) };
+        if kind == 0 {
+            unsafe {
+                DeleteObject(region);
+            }
+            return None;
+        }
+        let mut rect = RECT::default();
+        let result = unsafe { GetRgnBox(region, &mut rect) };
+        unsafe {
+            DeleteObject(region);
+        }
+        (result != 0).then(|| Rect {
+            x: rect.left,
+            y: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        })
+    }
+
+    pub fn window_is_above(upper_raw: isize, lower_raw: isize) -> Option<bool> {
+        if upper_raw == 0 || lower_raw == 0 || upper_raw == lower_raw {
+            return None;
+        }
+        let upper = hwnd(upper_raw);
+        let lower = hwnd(lower_raw);
+        let mut current = unsafe { wm::GetTopWindow(std::ptr::null_mut()) };
+        let mut guard = 0;
+        while !current.is_null() && guard < 10_000 {
+            if current == upper {
+                return Some(true);
+            }
+            if current == lower {
+                return Some(false);
+            }
+            current = unsafe { wm::GetWindow(current, wm::GW_HWNDNEXT) };
+            guard += 1;
+        }
+        None
+    }
+
+    /// 枚举进程并读取可执行文件完整路径；读不到路径的进程会被跳过。
+    pub fn list_processes() -> Vec<ProcessInfo> {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut out = Vec::new();
+        let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+        while ok != 0 {
+            let pid = entry.th32ProcessID;
+            if pid != 0 {
+                let image_path = process_image_path(pid);
+                if !image_path.is_empty() {
+                    out.push(ProcessInfo { pid, image_path });
+                }
+            }
+            ok = unsafe { Process32NextW(snapshot, &mut entry) };
+        }
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        out
+    }
     /// Chromium 的网页内容子窗口 `Chrome_RenderWidgetHostHWND` 决定了 viewport 的真实内衬。
     pub fn chrome_content_insets(raw: isize) -> Option<Insets> {
         if raw == 0 {
@@ -436,11 +583,7 @@ mod windows_impl {
         }
         let h = hwnd(raw);
         let before = unsafe { wm::GetWindowLongPtrW(h, wm::GWL_STYLE) };
-        let mask = (wm::WS_CAPTION
-            | wm::WS_THICKFRAME
-            | wm::WS_MINIMIZEBOX
-            | wm::WS_MAXIMIZEBOX
-            | wm::WS_SYSMENU) as isize;
+        let mask = (wm::WS_CAPTION | wm::WS_THICKFRAME) as isize;
         let after = before & !mask;
         if after == before {
             return false;
@@ -677,6 +820,364 @@ mod windows_impl {
         }
     }
 
+    pub fn restore_app_window(raw: isize) {
+        if raw == 0 {
+            return;
+        }
+        let h = hwnd(raw);
+        let before = unsafe { wm::GetWindowLongPtrW(h, wm::GWL_EXSTYLE) };
+        let after = (before | wm::WS_EX_APPWINDOW as isize) & !(wm::WS_EX_TOOLWINDOW as isize);
+        if after != before {
+            unsafe {
+                wm::SetWindowLongPtrW(h, wm::GWL_EXSTYLE, after);
+            }
+            refresh_frame(h);
+        }
+    }
+
+    /// 误认领时按认领前保存的样式恢复窗口，绝不关闭对方。
+    pub fn restore_claimed_window(
+        raw: isize,
+        original_style: Option<isize>,
+        original_exstyle: Option<isize>,
+    ) {
+        if raw == 0 || !is_window(raw) {
+            return;
+        }
+        let h = hwnd(raw);
+        let _ = set_region(raw, None, &[], &[], 0);
+        set_window_topmost(raw, false, None);
+        unsafe {
+            if let Some(style) = original_style {
+                wm::SetWindowLongPtrW(h, wm::GWL_STYLE, style);
+            }
+            if let Some(exstyle) = original_exstyle {
+                wm::SetWindowLongPtrW(h, wm::GWL_EXSTYLE, exstyle);
+            }
+            refresh_frame(h);
+            wm::ShowWindow(h, wm::SW_SHOWNORMAL);
+        }
+    }
+    pub fn window_styles(raw: isize) -> Option<(isize, isize)> {
+        if raw == 0 || !is_window(raw) {
+            return None;
+        }
+        let h = hwnd(raw);
+        unsafe {
+            Some((
+                wm::GetWindowLongPtrW(h, wm::GWL_STYLE),
+                wm::GetWindowLongPtrW(h, wm::GWL_EXSTYLE),
+            ))
+        }
+    }
+    pub fn window_has_frame(raw: isize) -> bool {
+        raw != 0
+            && unsafe {
+                wm::GetWindowLongPtrW(hwnd(raw), wm::GWL_STYLE)
+                    & ((wm::WS_CAPTION | wm::WS_THICKFRAME) as isize)
+                    != 0
+            }
+    }
+
+    pub fn window_is_topmost(raw: isize) -> Option<bool> {
+        if raw == 0 || !is_window(raw) {
+            return None;
+        }
+        let ex = unsafe { wm::GetWindowLongPtrW(hwnd(raw), wm::GWL_EXSTYLE) };
+        Some(ex & 0x0000_0008 != 0)
+    }
+
+    /// 不发送 WM_WINDOWPOSCHANGING，绕过 Chrome 对窄分格窗口的最小宽度钳制。
+    pub fn move_window_no_clamp(raw: isize, x: i32, y: i32, width: i32, height: i32) -> bool {
+        if raw == 0 {
+            return false;
+        }
+        unsafe {
+            wm::SetWindowPos(
+                hwnd(raw),
+                std::ptr::null_mut(),
+                x,
+                y,
+                width.max(1),
+                height.max(1),
+                wm::SWP_NOZORDER | wm::SWP_NOACTIVATE | wm::SWP_NOSENDCHANGING,
+            ) != 0
+        }
+    }
+
+    /// Win11：关闭 DWM 系统背板（Mica/Acrylic）。Win10 上返回 false 属正常。
+    pub fn disable_window_backdrop(raw: isize) -> bool {
+        if raw == 0 {
+            return false;
+        }
+        let value: u32 = 1; // DWMSBT_NONE
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd(raw),
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&value as *const u32).cast(),
+                4,
+            ) == 0
+        }
+    }
+
+    pub fn window_backdrop_type(raw: isize) -> Option<u32> {
+        if raw == 0 {
+            return None;
+        }
+        let mut value: u32 = 0;
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd(raw),
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&mut value as *mut u32).cast(),
+                4,
+            )
+        };
+        (hr == 0).then_some(value)
+    }
+
+    pub fn window_backdrop_is_painted(raw: isize) -> bool {
+        window_backdrop_type(raw)
+            .map(|value| value != 1)
+            .unwrap_or(false)
+    }
+
+    pub fn point_in_window_region(raw: isize, x: i32, y: i32) -> Option<bool> {
+        if raw == 0 {
+            return None;
+        }
+        let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        if region.is_null() {
+            return None;
+        }
+        let kind = unsafe { GetWindowRgn(hwnd(raw), region) };
+        let result = if kind == 0 {
+            true
+        } else {
+            unsafe { PtInRegion(region, x, y) != 0 }
+        };
+        unsafe {
+            DeleteObject(region);
+        }
+        Some(result)
+    }
+
+    pub fn window_pid(raw: isize) -> u32 {
+        if raw == 0 {
+            return 0;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            wm::GetWindowThreadProcessId(hwnd(raw), &mut pid);
+        }
+        pid
+    }
+
+    pub fn process_image_path(pid: u32) -> String {
+        if pid == 0 {
+            return String::new();
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size) };
+        unsafe {
+            CloseHandle(h);
+        }
+        if ok != 0 {
+            String::from_utf16_lossy(&buf[..size as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn process_creation_time(pid: u32) -> Option<u64> {
+        if pid == 0 {
+            return None;
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = unsafe { GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) };
+        unsafe {
+            CloseHandle(h);
+        }
+        if ok == 0 {
+            return None;
+        }
+        let filetime = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+        if filetime == 0 {
+            return None;
+        }
+        Some(filetime / 10_000 - 11_644_473_600_000)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn read_process_memory(handle: HANDLE, address: u64, size: usize) -> Option<Vec<u8>> {
+        let mut buffer = vec![0u8; size];
+        let mut read = 0usize;
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle,
+                address as usize as *const core::ffi::c_void,
+                buffer.as_mut_ptr().cast(),
+                size,
+                &mut read,
+            )
+        };
+        (ok != 0 && read == size).then_some(buffer)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn read_process_ptr(handle: HANDLE, address: u64) -> Option<u64> {
+        let bytes = read_process_memory(handle, address, 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    /// 下到目标进程 PEB 读完整命令行；仅在 x64 上读取，失败时返回 None 由调用方退回只看 exe。
+    pub fn process_command_line(pid: u32) -> Option<String> {
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let _ = pid;
+            return None;
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            if pid == 0 {
+                return None;
+            }
+            let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+            if h.is_null() {
+                return None;
+            }
+            let result = (|| {
+                let mut pbi = [0u8; 48];
+                let mut returned = 0u32;
+                let status = unsafe {
+                    NtQueryInformationProcess(
+                        h,
+                        0,
+                        pbi.as_mut_ptr().cast(),
+                        pbi.len() as u32,
+                        &mut returned,
+                    )
+                };
+                if status != 0 {
+                    return None;
+                }
+                let peb = u64::from_le_bytes(pbi[8..16].try_into().ok()?);
+                if peb == 0 {
+                    return None;
+                }
+                let params = read_process_ptr(h, peb + 0x20)?;
+                if params == 0 {
+                    return None;
+                }
+                let unicode = read_process_memory(h, params + 0x70, 16)?;
+                let bytes = u16::from_le_bytes(unicode[0..2].try_into().ok()?) as usize;
+                let buffer_ptr = u64::from_le_bytes(unicode[8..16].try_into().ok()?);
+                if bytes == 0 || bytes > 0x8000 || buffer_ptr == 0 {
+                    return None;
+                }
+                let raw = read_process_memory(h, buffer_ptr, bytes)?;
+                let mut units = Vec::with_capacity(bytes / 2);
+                for chunk in raw.chunks_exact(2) {
+                    units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                }
+                while units.last() == Some(&0) {
+                    units.pop();
+                }
+                let text = String::from_utf16_lossy(&units);
+                text.to_ascii_lowercase().contains(".exe").then_some(text)
+            })();
+            unsafe {
+                CloseHandle(h);
+            }
+            result
+        }
+    }
+
+    pub fn suspend_process(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let h = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
+        if h.is_null() {
+            return false;
+        }
+        let status = unsafe { NtSuspendProcess(h) };
+        unsafe {
+            CloseHandle(h);
+        }
+        status >= 0
+    }
+
+    pub fn resume_process(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let h = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
+        if h.is_null() {
+            return false;
+        }
+        let status = unsafe { NtResumeProcess(h) };
+        unsafe {
+            CloseHandle(h);
+        }
+        status >= 0
+    }
+
+    pub fn query_user_notification_state() -> Option<u32> {
+        let mut state = 0i32;
+        let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+        (hr == 0).then_some(state as u32)
+    }
+
+    pub fn foreground_root_window() -> isize {
+        unsafe {
+            let foreground = wm::GetForegroundWindow();
+            if foreground.is_null() {
+                return 0;
+            }
+            let root = wm::GetAncestor(foreground, wm::GA_ROOT);
+            if root.is_null() {
+                foreground as isize
+            } else {
+                root as isize
+            }
+        }
+    }
+
+    pub fn is_window_fullscreen(raw: isize) -> bool {
+        if raw == 0 || !is_window_visible(raw) {
+            return false;
+        }
+        let Some(rect) = get_window_rect(raw) else {
+            return false;
+        };
+        let monitor = unsafe { MonitorFromWindow(hwnd(raw), MONITOR_DEFAULTTONEAREST) };
+        if monitor.is_null() {
+            return false;
+        }
+        let mut info = MONITORINFO::default();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return false;
+        }
+        rect.x <= info.rcMonitor.left + 2
+            && rect.y <= info.rcMonitor.top + 2
+            && rect.x + rect.width >= info.rcMonitor.right - 2
+            && rect.y + rect.height >= info.rcMonitor.bottom - 2
+    }
     pub fn process_alive(pid: u32) -> bool {
         if pid == 0 {
             return false;
@@ -699,7 +1200,7 @@ pub use windows_impl::*;
 
 #[cfg(not(windows))]
 mod fallback {
-    use super::{BrowserWindowInfo, Insets, PanelHookEvent, Rect};
+    use super::{BrowserWindowInfo, Insets, PanelHookEvent, ProcessInfo, Rect};
 
     pub fn install_panel_hook(_: isize, _: Box<dyn Fn(PanelHookEvent) + Send + Sync>) -> bool {
         false
@@ -778,6 +1279,77 @@ mod fallback {
     pub fn shell_open(_: &str) -> Result<(), String> {
         Err("仅支持 Windows".into())
     }
+    pub fn window_class_name(_: isize) -> String {
+        String::new()
+    }
+    pub fn monitor_rect_for_window(_: isize) -> Option<Rect> {
+        None
+    }
+    pub fn window_extended_frame_bounds(_: isize) -> Option<Rect> {
+        None
+    }
+    pub fn window_region_box(_: isize) -> Option<Rect> {
+        None
+    }
+    pub fn window_is_above(_: isize, _: isize) -> Option<bool> {
+        None
+    }
+    pub fn list_processes() -> Vec<ProcessInfo> {
+        Vec::new()
+    }
+    pub fn restore_claimed_window(_: isize, _: Option<isize>, _: Option<isize>) {}
+    pub fn window_styles(_: isize) -> Option<(isize, isize)> {
+        None
+    }
+    pub fn restore_app_window(_: isize) {}
+    pub fn window_has_frame(_: isize) -> bool {
+        false
+    }
+    pub fn window_is_topmost(_: isize) -> Option<bool> {
+        None
+    }
+    pub fn move_window_no_clamp(_: isize, _: i32, _: i32, _: i32, _: i32) -> bool {
+        false
+    }
+    pub fn disable_window_backdrop(_: isize) -> bool {
+        false
+    }
+    pub fn window_backdrop_type(_: isize) -> Option<u32> {
+        None
+    }
+    pub fn window_backdrop_is_painted(_: isize) -> bool {
+        false
+    }
+    pub fn point_in_window_region(_: isize, _: i32, _: i32) -> Option<bool> {
+        None
+    }
+    pub fn window_pid(_: isize) -> u32 {
+        0
+    }
+    pub fn process_image_path(_: u32) -> String {
+        String::new()
+    }
+    pub fn process_creation_time(_: u32) -> Option<u64> {
+        None
+    }
+    pub fn process_command_line(_: u32) -> Option<String> {
+        None
+    }
+    pub fn suspend_process(_: u32) -> bool {
+        false
+    }
+    pub fn resume_process(_: u32) -> bool {
+        false
+    }
+    pub fn query_user_notification_state() -> Option<u32> {
+        None
+    }
+    pub fn foreground_root_window() -> isize {
+        0
+    }
+    pub fn is_window_fullscreen(_: isize) -> bool {
+        false
+    }
     pub fn process_alive(_: u32) -> bool {
         false
     }
@@ -789,6 +1361,25 @@ pub use fallback::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_own_process_metadata() {
+        let pid = std::process::id();
+        let exe = process_image_path(pid);
+        assert!(exe.to_lowercase().ends_with(".exe"), "exe={exe}");
+        let created = process_creation_time(pid).expect("creation time");
+        assert!(created > 0);
+        let cmd = process_command_line(pid).expect("command line");
+        assert!(cmd.to_lowercase().contains(".exe"), "cmd={cmd}");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn lists_current_process_with_image_path() {
+        let me = std::process::id();
+        let found = list_processes().into_iter().any(|p| p.pid == me);
+        assert!(found, "current process missing from Toolhelp snapshot");
+    }
 
     #[cfg(windows)]
     #[test]

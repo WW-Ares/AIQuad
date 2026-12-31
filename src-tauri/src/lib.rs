@@ -1,3 +1,4 @@
+mod monitor;
 mod shortcuts;
 mod startup;
 mod tray;
@@ -8,9 +9,14 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use aiquad_browser::profile::command_line_user_data_dir;
 use aiquad_browser::{detect_browsers, pick_browser, BrowserInfo, BrowserManager, PanelGeometry};
 use aiquad_core::{default_user_data_dir, profiles_root, AppConfig, ConfigStore, PaneRect, Rect};
-use aiquad_diagnostics::{build_diagnostics_value, clear_profile_cache, scan_profile_cache};
+use aiquad_diagnostics::{
+    build_diagnostics_value, clear_profile_cache, collect_profile_health, install_file_log,
+    log_error, log_info, log_path, log_warn, read_tail, scan_profile_cache, startup_state_summary,
+    DiagnosticsExtras,
+};
 use aiquad_win32 as w32;
 use serde_json::{json, Value};
 use tauri::{
@@ -24,7 +30,7 @@ pub struct AppState {
     pub(crate) config: Mutex<ConfigStore>,
     pub(crate) manager: Mutex<BrowserManager>,
     browsers: Mutex<Vec<BrowserInfo>>,
-    browser: Mutex<Option<BrowserInfo>>,
+    pub(crate) browser: Mutex<Option<BrowserInfo>>,
     pub(crate) shortcut_issues: Mutex<Vec<Value>>,
     pub(crate) registered_shortcuts: Mutex<HashMap<u32, String>>,
     pub(crate) shutdown_once: AtomicBool,
@@ -32,7 +38,8 @@ pub struct AppState {
     drag_base: Mutex<Option<(i32, i32, f64)>>,
     warnings: Mutex<Vec<String>>,
     auto_sync_started: AtomicBool,
-    sync_lock: Mutex<()>,
+    sync_running: AtomicBool,
+    sync_pending: AtomicBool,
     user_data_dir: PathBuf,
     pub(crate) profiles_root: PathBuf,
 }
@@ -142,28 +149,47 @@ fn refresh_browser_selection(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_sync_instances(app: AppHandle) {
+pub(crate) fn spawn_sync_instances(app: AppHandle) {
+    let state = app.state::<AppState>();
+    state.sync_pending.store(true, Ordering::SeqCst);
+    if state.sync_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
-        let Ok(_guard) = state.sync_lock.lock() else {
-            return;
-        };
-        let cfg = match state.config.lock() {
-            Ok(c) => c.typed(),
-            Err(_) => return,
-        };
-        let browser = match state.browser.lock() {
-            Ok(b) => b.clone(),
-            Err(_) => return,
-        };
-        let list = match state.manager.lock() {
-            Ok(mut mgr) => match mgr.sync_instances(browser.as_ref(), &cfg) {
-                Ok(list) => list,
-                Err(_) => mgr.list(),
-            },
-            Err(_) => return,
-        };
-        let _ = app.emit("instances-updated", list);
+        loop {
+            state.sync_pending.store(false, Ordering::SeqCst);
+            let cfg = match state.config.lock() {
+                Ok(c) => Some(c.typed()),
+                Err(_) => None,
+            };
+            let browser = match state.browser.lock() {
+                Ok(b) => Some(b.clone()),
+                Err(_) => None,
+            };
+            if let (Some(cfg), Some(browser)) = (cfg, browser) {
+                let list = match state.manager.lock() {
+                    Ok(mut mgr) => match mgr.sync_instances(browser.as_ref(), &cfg) {
+                        Ok(list) => Some(list),
+                        Err(_) => Some(mgr.list()),
+                    },
+                    Err(_) => None,
+                };
+                if let Some(list) = list {
+                    let _ = app.emit("instances-updated", list);
+                }
+            }
+            if state.sync_pending.swap(false, Ordering::SeqCst) {
+                continue;
+            }
+            state.sync_running.store(false, Ordering::SeqCst);
+            if state.sync_pending.load(Ordering::SeqCst)
+                && !state.sync_running.swap(true, Ordering::SeqCst)
+            {
+                continue;
+            }
+            break;
+        }
     });
 }
 
@@ -172,11 +198,6 @@ pub(crate) fn show_panel(app: &AppHandle) -> Result<(), String> {
         .get_webview_window("panel")
         .ok_or_else(|| "找不到面板窗口".to_string())?;
     let state = app.state::<AppState>();
-    state
-        .manager
-        .lock()
-        .map_err(|_| lock_err())?
-        .set_suppressed(false);
     win.show().map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
@@ -186,8 +207,33 @@ pub(crate) fn show_panel(app: &AppHandle) -> Result<(), String> {
         }
     }
     sync_panel_geometry(app, &state)?;
+    state
+        .manager
+        .lock()
+        .map_err(|_| lock_err())?
+        .set_suppressed(false);
     let _ = app.emit("panel-shown", ());
     spawn_sync_instances(app.clone());
+    let app_for_focus = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let state = app_for_focus.state::<AppState>();
+        if state.shutdown_once.load(Ordering::SeqCst) {
+            return;
+        }
+        let allow = state
+            .manager
+            .lock()
+            .map(|manager| {
+                manager.fullscreen_mode() == aiquad_browser::launch::FullscreenMode::None
+            })
+            .unwrap_or(false);
+        if allow {
+            if let Ok(manager) = state.manager.lock() {
+                let _ = manager.focus_first_input();
+            }
+        }
+    });
     Ok(())
 }
 
@@ -222,7 +268,7 @@ fn get_app_info(app: AppHandle, state: State<AppState>) -> Result<Value, String>
         .unwrap_or(0);
     Ok(json!({
         "version": APP_VERSION,
-        "shell": "tauri-2-poc",
+        "shell": "tauri-2",
         "userData": state.user_data_dir.to_string_lossy(),
         "profiles": state.profiles_root.to_string_lossy(),
         "browser": browser,
@@ -236,7 +282,11 @@ fn get_app_info(app: AppHandle, state: State<AppState>) -> Result<Value, String>
 }
 
 #[tauri::command]
-fn save_config(patch: Value, app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+async fn save_config(
+    patch: Value,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
     let shortcuts_changed = patch.get("shortcuts").is_some();
     let auto_start_changed = patch.get("autoStart").is_some();
     let (before, next_value, after) = {
@@ -274,6 +324,7 @@ fn save_config(patch: Value, app: AppHandle, state: State<AppState>) -> Result<V
         || before.shared_session != after.shared_session
         || before.keep_background_active != after.keep_background_active
         || browser_changed;
+    let hibernate_changed = before.hibernate_background != after.hibernate_background;
     if needs_restart {
         if let Ok(mut manager) = state.manager.lock() {
             manager.shutdown_all_blocking(4000);
@@ -298,6 +349,9 @@ fn save_config(patch: Value, app: AppHandle, state: State<AppState>) -> Result<V
     };
 
     let _ = app.emit("config-updated", next_value.clone());
+    if needs_restart || hibernate_changed {
+        spawn_sync_instances(app.clone());
+    }
     Ok(json!({ "config": next_value, "shortcutIssues": issues }))
 }
 
@@ -316,11 +370,11 @@ fn shortcut_issues(state: State<AppState>) -> Result<Vec<Value>, String> {
 }
 
 #[tauri::command]
-fn set_pane_ai(
+async fn set_pane_ai(
     pane_id: String,
     ai_id: String,
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<Value, String> {
     let value = {
         let mut store = state.config.lock().map_err(|_| lock_err())?;
@@ -364,12 +418,16 @@ pub(crate) fn apply_layout(layout: String, app: &AppHandle) -> Result<Value, Str
 }
 
 #[tauri::command]
-fn set_layout(layout: String, app: AppHandle) -> Result<Value, String> {
+async fn set_layout(layout: String, app: AppHandle) -> Result<Value, String> {
     apply_layout(layout, &app)
 }
 
 #[tauri::command]
-fn pane_rects(rects: Vec<PaneRect>, app: AppHandle, state: State<AppState>) -> Result<(), String> {
+async fn pane_rects(
+    rects: Vec<PaneRect>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     sync_panel_geometry(&app, &state)?;
     state
         .manager
@@ -383,11 +441,11 @@ fn pane_rects(rects: Vec<PaneRect>, app: AppHandle, state: State<AppState>) -> R
 }
 
 #[tauri::command]
-fn pane_occlude(
+async fn pane_occlude(
     pane_id: String,
     on: bool,
     hole: Option<Rect>,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<(), String> {
     state
         .manager
@@ -398,11 +456,11 @@ fn pane_occlude(
 }
 
 #[tauri::command]
-fn instance_action(
+async fn instance_action(
     pane_id: String,
     action: String,
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<(), String> {
     match action.as_str() {
         "focus" => {
@@ -543,12 +601,12 @@ pub(crate) fn toggle_panel_window(app: &AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn panel_toggle(app: AppHandle) -> Result<(), String> {
+async fn panel_toggle(app: AppHandle) -> Result<(), String> {
     toggle_panel_window(&app)
 }
 
 #[tauri::command]
-fn panel_hide(app: AppHandle) -> Result<(), String> {
+async fn panel_hide(app: AppHandle) -> Result<(), String> {
     hide_panel(&app)
 }
 
@@ -575,18 +633,27 @@ fn panel_drag_move(dx: f64, dy: f64, app: AppHandle, state: State<AppState>) -> 
     let ny = by + (dy * scale).round() as i32;
     win.set_position(PhysicalPosition::new(nx, ny))
         .map_err(|e| e.to_string())?;
-    sync_panel_geometry(&app, &state)?;
+    let pos = win.inner_position().map_err(|e| e.to_string())?;
+    if let Ok(mut manager) = state.manager.try_lock() {
+        manager.set_panel_position(pos.x, pos.y);
+    }
+    let _ = &app;
     Ok(())
 }
 
 #[tauri::command]
-fn panel_drag_end(state: State<AppState>) -> Result<(), String> {
+fn panel_drag_end(app: AppHandle, state: State<AppState>) -> Result<(), String> {
     *state.drag_base.lock().map_err(|_| lock_err())? = None;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let _ = sync_panel_geometry(&app, &state);
+    });
     Ok(())
 }
 
 #[tauri::command]
-fn mouse_passthrough(through: bool, state: State<AppState>) -> Result<(), String> {
+async fn mouse_passthrough(through: bool, state: State<'_, AppState>) -> Result<(), String> {
     state
         .manager
         .lock()
@@ -596,19 +663,19 @@ fn mouse_passthrough(through: bool, state: State<AppState>) -> Result<(), String
 }
 
 #[tauri::command]
-fn sync_instances(app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+async fn sync_instances(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
     let list = state.manager.lock().map_err(|_| lock_err())?.list();
     spawn_sync_instances(app);
     Ok(json!(list))
 }
 
 #[tauri::command]
-fn open_path(path: String) -> Result<(), String> {
+async fn open_path(path: String) -> Result<(), String> {
     w32::shell_open(&path)
 }
 
 #[tauri::command]
-fn open_external(url: String) -> Result<(), String> {
+async fn open_external(url: String) -> Result<(), String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("只允许打开 http/https 链接".into());
     }
@@ -616,19 +683,23 @@ fn open_external(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_cache_stats(state: State<AppState>) -> Value {
+async fn get_cache_stats(state: State<'_, AppState>) -> Result<Value, String> {
     let stat = scan_profile_cache(&state.profiles_root);
-    serde_json::to_value(stat).unwrap_or(Value::Null)
+    Ok(serde_json::to_value(stat).unwrap_or(Value::Null))
 }
 
 #[tauri::command]
-fn clear_cache(state: State<AppState>) -> Value {
+async fn clear_cache(state: State<'_, AppState>) -> Result<Value, String> {
     let result = clear_profile_cache(&state.profiles_root);
-    serde_json::to_value(result).unwrap_or(Value::Null)
+    Ok(serde_json::to_value(result).unwrap_or(Value::Null))
 }
 
 #[tauri::command]
-fn set_always_on_top(value: bool, app: AppHandle, state: State<AppState>) -> Result<(), String> {
+async fn set_always_on_top(
+    value: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let next = {
         let mut store = state.config.lock().map_err(|_| lock_err())?;
         store
@@ -644,15 +715,62 @@ fn set_always_on_top(value: bool, app: AppHandle, state: State<AppState>) -> Res
 }
 
 #[tauri::command]
-fn get_diagnostics(app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+async fn get_diagnostics(_app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
     let cfg = state.config.lock().map_err(|_| lock_err())?.typed();
-    let browser = serde_json::to_value(state.browser.lock().map_err(|_| lock_err())?.clone())
-        .unwrap_or(Value::Null);
+    let selected_browser = state.browser.lock().map_err(|_| lock_err())?.clone();
+    let browser = serde_json::to_value(selected_browser.clone()).unwrap_or(Value::Null);
     let browsers = serde_json::to_value(state.browsers.lock().map_err(|_| lock_err())?.clone())
         .unwrap_or(Value::Null);
-    let instances = serde_json::to_value(state.manager.lock().map_err(|_| lock_err())?.list())
-        .unwrap_or(Value::Null);
+    let (instances, fullscreen_mode) = {
+        let manager = state.manager.lock().map_err(|_| lock_err())?;
+        (
+            serde_json::to_value(manager.list()).unwrap_or(Value::Null),
+            manager.fullscreen_mode().as_str().to_string(),
+        )
+    };
     let warnings = state.warnings.lock().map_err(|_| lock_err())?.clone();
+
+    let selected_exe = selected_browser
+        .as_ref()
+        .map(|b| normalize_path(&b.exe_path));
+    let browser_processes: Vec<(u32, Option<String>)> = w32::list_processes()
+        .into_iter()
+        .filter(|p| {
+            let exe = normalize_path(&p.image_path);
+            matches!(
+                exe.rsplit('/').next().unwrap_or(""),
+                "chrome.exe" | "msedge.exe"
+            ) || selected_exe.as_deref() == Some(exe.as_str())
+        })
+        .map(|p| {
+            let dir = w32::process_command_line(p.pid)
+                .as_deref()
+                .and_then(command_line_user_data_dir);
+            (p.pid, dir)
+        })
+        .collect();
+    let (profile_health, profile_notes) = collect_profile_health(&state.profiles_root, |_, dir| {
+        let expected = normalize_path(&dir.to_string_lossy());
+        browser_processes
+            .iter()
+            .filter(|(_, cmd_dir)| {
+                cmd_dir
+                    .as_deref()
+                    .map(|raw| normalize_path(raw) == expected)
+                    .unwrap_or(false)
+            })
+            .map(|(pid, _)| *pid)
+            .collect()
+    });
+
+    let log_file = log_path().unwrap_or_else(|| state.user_data_dir.join("logs").join("main.log"));
+    let log_tail = read_tail(&log_file, 64 * 1024, 200);
+    let logs = json!({
+        "path": log_file.to_string_lossy(),
+        "tail": log_tail,
+        "maxBytes": 2 * 1024 * 1024,
+    });
+    let startup_state = startup_state_summary(&state.user_data_dir);
     let config_summary = json!({
         "sharedSession": cfg.shared_session,
         "layout": cfg.layout,
@@ -662,8 +780,18 @@ fn get_diagnostics(app: AppHandle, state: State<AppState>) -> Result<Value, Stri
         "paneCleanupDelayMin": cfg.pane_cleanup_delay_min,
         "cacheCleanup": cfg.cache_cleanup,
         "windowMode": cfg.window_mode,
+        "startupWaitNetwork": cfg.startup_wait_network,
+        "startupWaitMaxSec": cfg.startup_wait_max_sec,
+        "startupDelaySec": cfg.startup_delay_sec,
     });
-    let _ = app;
+    let extras = DiagnosticsExtras {
+        generated_at: aiquad_diagnostics::logging::iso_now(),
+        profile_health,
+        startup_state,
+        logs,
+        fullscreen_mode,
+        notes: profile_notes,
+    };
     Ok(build_diagnostics_value(
         APP_VERSION,
         &state.user_data_dir.to_string_lossy(),
@@ -672,6 +800,7 @@ fn get_diagnostics(app: AppHandle, state: State<AppState>) -> Result<Value, Stri
         browsers,
         config_summary,
         instances,
+        extras,
         &warnings,
     ))
 }
@@ -732,12 +861,12 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn copy_text(text: String) -> Result<(), String> {
+async fn copy_text(text: String) -> Result<(), String> {
     copy_to_clipboard(&text)
 }
 
 #[tauri::command]
-fn test_proxy(proxy: Value, url: String) -> Value {
+async fn test_proxy(proxy: Value, url: String) -> Value {
     let parsed = serde_json::from_value::<aiquad_core::ProxyConfig>(proxy).ok();
     let result = aiquad_browser::proxy::test_proxy(parsed.as_ref(), &url);
     serde_json::to_value(result)
@@ -757,7 +886,7 @@ pub fn self_test() -> Result<(), String> {
     let picked = pick_browser(&cfg.browser_preference, &cfg.custom_browser_path);
     let report = json!({
         "version": APP_VERSION,
-        "shell": "tauri-2-poc",
+        "shell": "tauri-2",
         "configVersion": cfg.version,
         "layout": cfg.layout,
         "windowMode": cfg.window_mode,
@@ -772,6 +901,11 @@ pub fn self_test() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+fn normalize_path(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
 fn stable_lock_key(text: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in text.as_bytes() {
@@ -783,6 +917,13 @@ fn stable_lock_key(text: &str) -> u64 {
 
 pub fn run() {
     let user_data_dir = default_user_data_dir();
+    if std::env::var_os("AIQUAD_USER_DATA_DIR").is_some()
+        && std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none()
+    {
+        let webview_data = user_data_dir.join("webview2");
+        let _ = std::fs::create_dir_all(&webview_data);
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_data);
+    }
     let lock_key = stable_lock_key(&user_data_dir.to_string_lossy().to_lowercase());
     let mutex_name = format!("Local\\AIQuad.Desktop.{lock_key:016x}");
     let event_name = format!("Local\\AIQuad.Desktop.{lock_key:016x}.wake");
@@ -800,10 +941,18 @@ pub fn run() {
             }
         };
 
+    let _ = install_file_log(&user_data_dir);
+    log_info(format!(
+        "[startup] AIQuad {} 启动（shell=tauri-2, userData={}）",
+        APP_VERSION,
+        user_data_dir.display()
+    ));
+    let gpu_fallback = startup::apply_gpu_fallback(&user_data_dir);
+
     let config_store = match ConfigStore::open(&user_data_dir) {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("[startup] 读取配置失败，无法启动：{err}");
+            log_error(format!("[startup] 读取配置失败，无法启动：{err}"));
             return;
         }
     };
@@ -812,6 +961,7 @@ pub fn run() {
     startup::run_startup_gate_if_needed(&config, instance_guard.as_deref());
 
     let guard_for_watcher = instance_guard.clone();
+    let setup_data_dir = user_data_dir.clone();
     let app = tauri::Builder::default()
         .setup(move |app| {
             let (typed, warnings) = {
@@ -827,7 +977,7 @@ pub fn run() {
             };
             let browsers = detect_browsers();
             let browser = pick_browser(&typed.browser_preference, &typed.custom_browser_path);
-            let profiles = profiles_root(&user_data_dir);
+            let profiles = profiles_root(&setup_data_dir);
             let manager = BrowserManager::new(profiles.clone());
             let state = AppState {
                 config,
@@ -841,8 +991,9 @@ pub fn run() {
                 drag_base: Mutex::new(None),
                 warnings: Mutex::new(warnings),
                 auto_sync_started: AtomicBool::new(false),
-                sync_lock: Mutex::new(()),
-                user_data_dir,
+                sync_running: AtomicBool::new(false),
+                sync_pending: AtomicBool::new(false),
+                user_data_dir: setup_data_dir.clone(),
                 profiles_root: profiles,
             };
             app.manage(state);
@@ -865,10 +1016,13 @@ pub fn run() {
             shortcuts::install_panel_hook(&handle);
             let _ = shortcuts::register_shortcuts(&handle, &state_ref);
             if let Err(err) = tray::build_tray(&handle, &typed) {
-                eprintln!("[tray] 托盘图标初始化失败（其余功能继续）：{err}");
+                log_warn(format!("[tray] 托盘图标初始化失败（其余功能继续）：{err}"));
             }
             startup::apply_autostart(typed.auto_start);
             startup::spawn_auto_cache_cleanup(handle.clone());
+            startup::mark_panel_ready(&setup_data_dir, gpu_fallback);
+            log_info("[startup] 面板初始化完成，写入 reachedReady=true");
+            monitor::start(handle.clone());
 
             if let Some(guard) = guard_for_watcher {
                 let app_for_watcher = handle.clone();
@@ -876,6 +1030,7 @@ pub fn run() {
                     if guard.wait_wake(250) {
                         let app = app_for_watcher.clone();
                         std::thread::spawn(move || {
+                            log_info("[startup] 第二实例唤醒主面板");
                             let _ = show_panel(&app);
                         });
                     }
@@ -919,6 +1074,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            log_info("[shutdown] 收到退出事件，开始优雅关闭浏览器");
             shortcuts::unregister_all(app_handle);
             shortcuts::shutdown_browsers_once(app_handle);
             w32::uninstall_panel_hook();
@@ -926,6 +1082,7 @@ pub fn run() {
                 let state = app_handle.state::<AppState>();
                 startup::cleanup_on_exit(&state.config, &state.profiles_root);
             };
+            log_info("[shutdown] 退出收尾完成");
         }
     });
 }
@@ -941,7 +1098,8 @@ mod tests {
 
     #[test]
     fn invalid_proxy_target_returns_error() {
-        let result = test_proxy(Value::Null, "file:///tmp/x".into());
+        let result =
+            tauri::async_runtime::block_on(test_proxy(Value::Null, "file:///tmp/x".into()));
         assert_eq!(result["ok"], false);
         assert!(result["error"].as_str().unwrap_or("").contains("不合法"));
     }

@@ -11,6 +11,7 @@ use aiquad_core::{AiService, AppConfig, ConfigStore, ProxyConfig};
 use aiquad_diagnostics::cache::CacheCleanResult;
 use aiquad_diagnostics::{clear_profile_cache, scan_profile_cache};
 use aiquad_win32 as w32;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{AppHandle, Manager};
 
@@ -38,6 +39,108 @@ pub struct StartupGateResult {
     pub last_errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupState {
+    pub reached_ready: Option<bool>,
+    pub auto_fallback: Option<bool>,
+    pub ts: Option<u64>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn startup_state_path(user_data_dir: &Path) -> std::path::PathBuf {
+    user_data_dir.join("startup-state.json")
+}
+
+pub fn read_startup_state(user_data_dir: &Path) -> Option<StartupState> {
+    let raw = std::fs::read(startup_state_path(user_data_dir)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+pub fn write_startup_state(user_data_dir: &Path, state: &StartupState) -> Result<(), String> {
+    let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+    w32::write_file_atomic(&startup_state_path(user_data_dir), &bytes).map_err(|e| e.to_string())
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            !v.is_empty() && v != "0" && v != "false"
+        })
+        .unwrap_or(false)
+}
+
+pub fn append_browser_arg(existing: &str, extra: &str) -> String {
+    let extra = extra.trim();
+    if extra.is_empty() {
+        return existing.trim().to_string();
+    }
+    let already = existing
+        .split_whitespace()
+        .any(|part| part.eq_ignore_ascii_case(extra));
+    if already {
+        return existing.trim().to_string();
+    }
+    if existing.trim().is_empty() {
+        extra.to_string()
+    } else {
+        format!("{} {extra}", existing.trim())
+    }
+}
+
+pub fn should_use_gpu_fallback(
+    prev: Option<&StartupState>,
+    force_gpu: bool,
+    manual_disable: bool,
+) -> bool {
+    !force_gpu
+        && (manual_disable
+            || prev.and_then(|s| s.reached_ready) == Some(false)
+            || prev.and_then(|s| s.auto_fallback) == Some(true))
+}
+
+/// 启动 WebView2 前决定是否启用粘性软件渲染降级，并先写入 `reachedReady=false`。
+pub fn apply_gpu_fallback(user_data_dir: &Path) -> bool {
+    let force_gpu = env_flag("AIQUAD_FORCE_GPU");
+    let manual_disable = env_flag("AIQUAD_DISABLE_GPU");
+    let prev = read_startup_state(user_data_dir);
+    let fallback = should_use_gpu_fallback(prev.as_ref(), force_gpu, manual_disable);
+    if fallback {
+        let current = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        let next = append_browser_arg(&current, "--disable-gpu");
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &next);
+        aiquad_diagnostics::log_warn(
+            "[startup] 启用 WebView2 软件渲染降级（--disable-gpu）；AIQUAD_FORCE_GPU=1 可解除",
+        );
+    }
+    let state = StartupState {
+        reached_ready: Some(false),
+        auto_fallback: Some(fallback),
+        ts: Some(now_ms()),
+    };
+    if let Err(err) = write_startup_state(user_data_dir, &state) {
+        aiquad_diagnostics::log_warn(format!("[startup] 写 startup-state.json 失败：{err}"));
+    }
+    fallback
+}
+
+pub fn mark_panel_ready(user_data_dir: &Path, auto_fallback: bool) {
+    let state = StartupState {
+        reached_ready: Some(true),
+        auto_fallback: Some(auto_fallback),
+        ts: Some(now_ms()),
+    };
+    if let Err(err) = write_startup_state(user_data_dir, &state) {
+        aiquad_diagnostics::log_warn(format!("[startup] 更新 startup-state.json 失败：{err}"));
+    }
+}
 pub fn launched_at_login() -> bool {
     std::env::args().any(|arg| arg == AUTOSTART_ARG || arg == "--aiquad-autostart")
 }
@@ -228,10 +331,10 @@ pub fn wait_for_network_ready(
         if results.len() < active {
             last_errors.push("部分目标探测超时".into());
         }
-        eprintln!(
+        aiquad_diagnostics::log_warn(format!(
             "[startup] 第 {rounds} 轮未就绪：{}",
             last_errors.join(" / ")
-        );
+        ));
     }
 
     done(StartupGateReason::Timeout, rounds, last_errors)
@@ -257,12 +360,12 @@ pub fn run_startup_gate_if_needed(
         return;
     }
 
-    eprintln!(
-        "[startup] 开机自启：固定延时 {}s，网络门={}，上限 {}s",
-        delay_sec, gate_on, cfg.startup_wait_max_sec
-    );
+    aiquad_diagnostics::log_info(format!(
+        "[startup] 开机自启：固定延时 {delay_sec}s，网络门={gate_on}，上限 {}s",
+        cfg.startup_wait_max_sec
+    ));
     if delay_sec > 0 && sleep_interruptible(Duration::from_secs(delay_sec), guard) {
-        eprintln!("[startup] 用户手动启动，跳过固定延时");
+        aiquad_diagnostics::log_info("[startup] 用户手动启动，跳过固定延时");
         return;
     }
     if !gate_on {
@@ -270,12 +373,15 @@ pub fn run_startup_gate_if_needed(
     }
     let targets = startup_targets(&cfg);
     let result = wait_for_network_ready(config, &targets, guard);
-    eprintln!(
+    aiquad_diagnostics::log_info(format!(
         "[startup] 放行（{:?}）：等待 {}ms，探测 {} 轮",
         result.reason, result.waited_ms, result.rounds
-    );
+    ));
     if !result.last_errors.is_empty() {
-        eprintln!("[startup] 最后未通：{}", result.last_errors.join(" / "));
+        aiquad_diagnostics::log_warn(format!(
+            "[startup] 最后未通：{}",
+            result.last_errors.join(" / ")
+        ));
     }
 }
 
@@ -303,7 +409,7 @@ pub fn apply_autostart(enabled: bool) {
             let exe = match std::env::current_exe() {
                 Ok(path) => path,
                 Err(err) => {
-                    eprintln!("[startup] 读取当前 exe 路径失败：{err}");
+                    aiquad_diagnostics::log_warn(format!("[startup] 读取当前 exe 路径失败：{err}"));
                     return;
                 }
             };
@@ -312,12 +418,12 @@ pub fn apply_autostart(enabled: bool) {
                 .create_subkey(path)
                 .and_then(|(key, _)| key.set_value("AIQuad", &value));
             if let Err(err) = result {
-                eprintln!("[startup] 写入开机自启失败：{err}");
+                aiquad_diagnostics::log_warn(format!("[startup] 写入开机自启失败：{err}"));
             }
         } else if let Ok(key) = hkcu.open_subkey_with_flags(path, KEY_SET_VALUE) {
             if let Err(err) = key.delete_value("AIQuad") {
                 if err.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("[startup] 删除开机自启失败：{err}");
+                    aiquad_diagnostics::log_warn(format!("[startup] 删除开机自启失败：{err}"));
                 }
             }
         }
@@ -350,11 +456,11 @@ pub fn spawn_auto_cache_cleanup(app: AppHandle) {
         if let Some(removed) =
             run_auto_cache_cleanup(&state.profiles_root, &mode, AUTO_CLEAN_THRESHOLD_BYTES)
         {
-            eprintln!(
+            aiquad_diagnostics::log_info(format!(
                 "[cache] 自动清理释放 {}，{} 项被占用",
                 removed.removed_text,
                 removed.skipped.len()
-            );
+            ));
         }
     });
 }
@@ -368,10 +474,10 @@ pub fn cleanup_on_exit(config: &Mutex<ConfigStore>, profiles_root: &Path) {
         return;
     }
     let removed = clear_profile_cache(profiles_root);
-    eprintln!(
+    aiquad_diagnostics::log_info(format!(
         "[cache] 退出清理：释放 {}（{} 项）",
         removed.removed_text, removed.removed_items
-    );
+    ));
 }
 
 #[cfg(test)]
@@ -472,5 +578,31 @@ mod tests {
         let targets = startup_targets(&cfg);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].id, "deepseek");
+    }
+    #[test]
+    fn gpu_fallback_is_sticky_until_forced() {
+        let prev = StartupState {
+            reached_ready: Some(false),
+            auto_fallback: Some(false),
+            ts: Some(1),
+        };
+        assert!(should_use_gpu_fallback(Some(&prev), false, false));
+        assert!(!should_use_gpu_fallback(Some(&prev), true, false));
+        let sticky = StartupState {
+            reached_ready: Some(true),
+            auto_fallback: Some(true),
+            ts: Some(2),
+        };
+        assert!(should_use_gpu_fallback(Some(&sticky), false, false));
+        assert!(!should_use_gpu_fallback(None, false, false));
+        assert!(should_use_gpu_fallback(None, false, true));
+    }
+
+    #[test]
+    fn browser_arg_append_preserves_user_debug_flags() {
+        let next = append_browser_arg("--remote-debugging-port=9333", "--disable-gpu");
+        assert_eq!(next, "--remote-debugging-port=9333 --disable-gpu");
+        assert_eq!(append_browser_arg(&next, "--disable-gpu"), next);
+        assert_eq!(append_browser_arg("", "--disable-gpu"), "--disable-gpu");
     }
 }

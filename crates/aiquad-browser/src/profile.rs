@@ -123,7 +123,10 @@ pub fn has_os_crypt(state: Option<&Map<String, Value>>) -> bool {
 /// 启动浏览器前整理档案，关键是：解析失败的 JSON 绝不覆盖写回，避免把 os_crypt 清掉。
 pub fn prepare_profile(dir: &Path) -> Result<bool, String> {
     if let Err(err) = fs::create_dir_all(dir) {
-        eprintln!("[profile] 创建档案目录失败 {}: {err}", dir.display());
+        aiquad_diagnostics::log_warn(format!(
+            "[profile] 创建档案目录失败 {}: {err}",
+            dir.display()
+        ));
         return Ok(false);
     }
 
@@ -133,14 +136,16 @@ pub fn prepare_profile(dir: &Path) -> Result<bool, String> {
     let pref_file = dir.join("Default").join("Preferences");
     let pref_read = read_json_object(&pref_file);
     if pref_read.exists && !pref_read.ok {
-        eprintln!(
+        aiquad_diagnostics::log_warn(format!(
             "[profile] Preferences 解析失败，保留原文件不改写：{}",
             pref_read.error.unwrap_or_default()
-        );
+        ));
     } else {
         let merged = merge_preferences(pref_read.value.as_ref().unwrap_or(&Map::new()));
         if let Err(err) = write_json_atomic(&pref_file, &Value::Object(merged)) {
-            eprintln!("[profile] 写入 Preferences 失败（继续启动）：{err}");
+            aiquad_diagnostics::log_warn(format!(
+                "[profile] 写入 Preferences 失败（继续启动）：{err}"
+            ));
         }
     }
 
@@ -148,23 +153,29 @@ pub fn prepare_profile(dir: &Path) -> Result<bool, String> {
     let state_read = read_json_object(&state_file);
     let cookies = dir.join("Default").join("Network").join("Cookies");
     if state_read.exists && !state_read.ok {
-        eprintln!(
+        aiquad_diagnostics::log_warn(format!(
             "[profile] Local State 解析失败，保留原文件不改写（避免 Cookie 解密密钥被清）：{}",
             state_read.error.unwrap_or_default()
-        );
+        ));
     } else if state_read.exists && !has_os_crypt(state_read.value.as_ref()) && cookies.exists() {
-        eprintln!("[profile] Local State 缺少 os_crypt 但已有 Cookies，保留原文件不改写");
+        aiquad_diagnostics::log_warn(
+            "[profile] Local State 缺少 os_crypt 但已有 Cookies，保留原文件不改写",
+        );
     } else {
         let merged = merge_local_state(state_read.value.as_ref().unwrap_or(&Map::new()));
         if let Err(err) = write_json_atomic(&state_file, &Value::Object(merged)) {
-            eprintln!("[profile] 写入 Local State 失败（继续启动）：{err}");
+            aiquad_diagnostics::log_warn(format!(
+                "[profile] 写入 Local State 失败（继续启动）：{err}"
+            ));
         }
     }
 
     let sentinel = dir.join("First Run");
     if !sentinel.exists() {
         if let Err(err) = fs::write(&sentinel, b"") {
-            eprintln!("[profile] 写入 First Run 失败（继续启动）：{err}");
+            aiquad_diagnostics::log_warn(format!(
+                "[profile] 写入 First Run 失败（继续启动）：{err}"
+            ));
         }
     }
     Ok(true)

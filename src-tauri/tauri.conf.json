@@ -33,6 +33,7 @@
     "targets": ["nsis"],
     "icon": ["../src/renderer/icon.ico"],
     "license": "GPL-2.0",
-    "shortDescription": "AIQuad Tauri 2 shell PoC"
+    "licenseFile": "../LICENSE",
+    "shortDescription": "AIQuad 桌面多 AI 分格面板"
   }
 }

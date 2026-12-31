@@ -323,7 +323,7 @@ pub fn install_panel_hook(app: &AppHandle) {
         hwnd,
         Box::new(move |event| match event {
             PanelHookEvent::QueryEndSession => {
-                // 当前 Rust 版没有挂起分格，不需要额外 Resume；直接允许结束会话。
+                // 挂起进程会在下面的同步关闭入口里先 resume，再发送 WM_CLOSE。
             }
             PanelHookEvent::EndSession => {
                 // 必须在 WndProc 内同步批处理，确保 Windows 杀进程前 Cookie 已落盘。
@@ -336,7 +336,9 @@ pub fn install_panel_hook(app: &AppHandle) {
         }),
     );
     if !installed {
-        eprintln!("[shortcuts] 面板消息钩子安装失败（关机钩子与全局快捷键不可用）");
+        aiquad_diagnostics::log_warn(
+            "[shortcuts] 面板消息钩子安装失败（关机钩子与全局快捷键不可用）",
+        );
     }
 }
 

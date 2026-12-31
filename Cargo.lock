@@ -28,6 +28,7 @@ name = "aiquad-browser"
 version = "0.4.19"
 dependencies = [
  "aiquad-core",
+ "aiquad-diagnostics",
  "aiquad-win32",
  "serde",
  "serde_json",
