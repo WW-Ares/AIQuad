@@ -11,6 +11,7 @@ aiquad-core = { path = "../aiquad-core" }
 aiquad-win32 = { path = "../aiquad-win32" }
 serde.workspace = true
 serde_json.workspace = true
+tungstenite = "0.30"
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]

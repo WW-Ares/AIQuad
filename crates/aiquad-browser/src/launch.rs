@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,9 @@ use aiquad_core::{AiService, AppConfig, PaneRect, Rect};
 use aiquad_win32 as w32;
 use serde::{Deserialize, Serialize};
 
+use crate::cdp::{
+    host_of_url, list_page_targets, read_devtools_port, site_hosts_from_urls, CdpSession, CdpTarget,
+};
 use crate::detect::BrowserInfo;
 use crate::profile::prepare_profile;
 use crate::proxy::{build_bypass_arg, build_proxy_server_arg, proxy_for_ai};
@@ -60,6 +64,9 @@ pub struct ManagedInstance {
     pub occluded: bool,
     pub hole: Option<Rect>,
     pub insets: Option<w32::Insets>,
+    pub port: Option<u16>,
+    pub target_id: Option<String>,
+    pub cdp: Option<Arc<CdpSession>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -169,12 +176,66 @@ pub fn build_browser_args(
     args
 }
 
+fn wait_for_devtools_port(profile_dir: &Path, timeout: Duration) -> Option<u16> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(port) = read_devtools_port(profile_dir) {
+            return Some(port);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn wait_for_cdp_target(
+    port: u16,
+    before_ids: &HashSet<String>,
+    taken_ids: &HashSet<String>,
+    want_host: &str,
+    timeout: Duration,
+) -> Option<CdpTarget> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let targets = list_page_targets(port);
+        let fresh_free = |t: &&CdpTarget| !before_ids.contains(&t.id) && !taken_ids.contains(&t.id);
+
+        if let Some(t) = targets
+            .iter()
+            .find(|t| fresh_free(t) && host_of_url(&t.url) == want_host)
+        {
+            return Some(t.clone());
+        }
+        if let Some(t) = targets.iter().find(fresh_free) {
+            return Some(t.clone());
+        }
+
+        if before_ids.is_empty() {
+            if let Some(t) = targets
+                .iter()
+                .find(|t| !taken_ids.contains(&t.id) && host_of_url(&t.url) == want_host)
+            {
+                return Some(t.clone());
+            }
+            if let Some(t) = targets.iter().find(|t| !taken_ids.contains(&t.id)) {
+                return Some(t.clone());
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
 pub struct BrowserManager {
     profiles_root: PathBuf,
     instances: HashMap<String, ManagedInstance>,
     rects: HashMap<String, PaneRect>,
     panel: Option<PanelGeometry>,
     shared_pid: Option<u32>,
+    shared_port: Option<u16>,
     passthrough: bool,
     suppressed: bool,
 }
@@ -187,6 +248,7 @@ impl BrowserManager {
             rects: HashMap::new(),
             panel: None,
             shared_pid: None,
+            shared_port: None,
             passthrough: true,
             suppressed: false,
         }
@@ -465,6 +527,9 @@ impl BrowserManager {
 
         // 同一格要重建时先优雅关旧窗口，避免 Chrome 认为档案仍在使用中。
         if let Some(old) = self.instances.remove(pane_id) {
+            if let Some(cdp) = &old.cdp {
+                cdp.close();
+            }
             if let Some(hwnd) = old.hwnd.filter(|h| w32::is_window(*h)) {
                 w32::post_close(hwnd);
                 let deadline = Instant::now() + Duration::from_secs(4);
@@ -496,6 +561,9 @@ impl BrowserManager {
             occluded: false,
             hole: None,
             insets: None,
+            port: None,
+            target_id: None,
+            cdp: None,
         };
         self.instances.insert(pane_id.to_string(), inst);
 
@@ -503,6 +571,21 @@ impl BrowserManager {
         if !shared_live {
             let _ = prepare_profile(&profile_dir);
         }
+
+        let live_port = if shared_live {
+            self.shared_port
+                .or_else(|| read_devtools_port(&self.profiles_root.join(SHARED_DIR_NAME)))
+        } else {
+            None
+        };
+        let before_targets: HashSet<String> = live_port
+            .map(|port| {
+                list_page_targets(port)
+                    .into_iter()
+                    .map(|target| target.id)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let before: HashSet<isize> = w32::list_browser_windows()
             .into_iter()
@@ -544,6 +627,69 @@ impl BrowserManager {
             inst.status = InstanceStatus::Ready;
             inst.error = None;
         }
+
+        let port = if shared {
+            let port =
+                live_port.or_else(|| wait_for_devtools_port(&profile_dir, Duration::from_secs(15)));
+            if let Some(value) = port {
+                self.shared_port = Some(value);
+            }
+            port
+        } else {
+            wait_for_devtools_port(&profile_dir, Duration::from_secs(15))
+        };
+
+        let mut target_id = None;
+        let mut cdp_session = None;
+        if let Some(port) = port {
+            let taken: HashSet<String> = self
+                .instances
+                .iter()
+                .filter(|(id, _)| id.as_str() != pane_id)
+                .filter_map(|(_, inst)| inst.target_id.clone())
+                .collect();
+            let want_host = host_of_url(&ai.url);
+            if let Some(target) = wait_for_cdp_target(
+                port,
+                &before_targets,
+                &taken,
+                &want_host,
+                Duration::from_secs(15),
+            ) {
+                let site_hosts =
+                    site_hosts_from_urls(config.ai_list.iter().map(|service| service.url.as_str()));
+                for attempt in 0..3 {
+                    match CdpSession::connect(&target.web_socket_debugger_url) {
+                        Ok(cdp) => {
+                            if !cdp.install_external_link_hook(site_hosts.clone()) {
+                                eprintln!("[cdp] {pane_id} 链接拦截器未确认，继续使用浏览器");
+                            }
+                            target_id = Some(target.id.clone());
+                            cdp_session = Some(Arc::new(cdp));
+                            break;
+                        }
+                        Err(err) => {
+                            if attempt == 2 {
+                                eprintln!("[cdp] {pane_id} 连接失败：{err}");
+                            } else {
+                                thread::sleep(Duration::from_millis(200));
+                            }
+                        }
+                    }
+                }
+            } else {
+                eprintln!("[cdp] {pane_id} 未找到对应页面目标");
+            }
+        } else {
+            eprintln!("[cdp] {pane_id} 未找到 DevToolsActivePort");
+        }
+
+        if let Some(inst) = self.instances.get_mut(pane_id) {
+            inst.port = port;
+            inst.target_id = target_id;
+            inst.cdp = cdp_session;
+        }
+
         self.apply_pane(pane_id);
         self.apply_panel_region();
         Ok(self.instances.get(pane_id).expect("just inserted").clone())
@@ -595,6 +741,9 @@ impl BrowserManager {
                             occluded: false,
                             hole: None,
                             insets: None,
+                            port: None,
+                            target_id: None,
+                            cdp: None,
                         },
                     );
                     continue;
@@ -617,8 +766,23 @@ impl BrowserManager {
         }
     }
 
+    pub fn reload(&self, pane_id: &str) -> Result<(), String> {
+        let inst = self
+            .instances
+            .get(pane_id)
+            .ok_or_else(|| "分格不存在".to_string())?;
+        let cdp = inst
+            .cdp
+            .as_ref()
+            .ok_or_else(|| "该分格尚未连接 CDP".to_string())?;
+        cdp.reload()
+    }
+
     pub fn close_pane(&mut self, pane_id: &str) {
         if let Some(old) = self.instances.remove(pane_id) {
+            if let Some(cdp) = &old.cdp {
+                cdp.close();
+            }
             if let Some(hwnd) = old.hwnd.filter(|h| w32::is_window(*h)) {
                 w32::post_close(hwnd);
                 let deadline = Instant::now() + Duration::from_secs(4);
@@ -629,12 +793,21 @@ impl BrowserManager {
         }
         if self.instances.is_empty() {
             self.shared_pid = None;
+            self.shared_port = None;
         }
         self.apply_panel_region();
     }
 
     /// 退出前优雅关闭所有浏览器窗口：WM_CLOSE + 最长等待落盘。绝不用映像名强杀。
     pub fn shutdown_all_blocking(&mut self, timeout_ms: u64) -> bool {
+        let cdp_sessions: Vec<Arc<CdpSession>> = self
+            .instances
+            .values()
+            .filter_map(|i| i.cdp.clone())
+            .collect();
+        for cdp in cdp_sessions {
+            cdp.close();
+        }
         let hwnds: Vec<isize> = self
             .instances
             .values()
@@ -654,6 +827,7 @@ impl BrowserManager {
         let all_closed = hwnds.iter().all(|h| !w32::is_window(*h));
         self.instances.clear();
         self.shared_pid = None;
+        self.shared_port = None;
         all_closed
     }
 }

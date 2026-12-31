@@ -1,3 +1,4 @@
+pub mod cdp;
 pub mod detect;
 pub mod launch;
 pub mod profile;

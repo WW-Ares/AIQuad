@@ -1,3 +1,7 @@
+mod shortcuts;
+mod tray;
+
+use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -19,11 +23,13 @@ use tauri::{
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct AppState {
-    config: Mutex<ConfigStore>,
-    manager: Mutex<BrowserManager>,
+    pub(crate) config: Mutex<ConfigStore>,
+    pub(crate) manager: Mutex<BrowserManager>,
     browsers: Mutex<Vec<BrowserInfo>>,
     browser: Mutex<Option<BrowserInfo>>,
-    shortcut_issues: Mutex<Vec<Value>>,
+    pub(crate) shortcut_issues: Mutex<Vec<Value>>,
+    pub(crate) registered_shortcuts: Mutex<HashMap<u32, String>>,
+    pub(crate) shutdown_once: AtomicBool,
     drag_base: Mutex<Option<(i32, i32, f64)>>,
     warnings: Mutex<Vec<String>>,
     auto_sync_started: AtomicBool,
@@ -32,11 +38,11 @@ pub struct AppState {
     profiles_root: PathBuf,
 }
 
-fn lock_err() -> String {
+pub(crate) fn lock_err() -> String {
     "内部状态锁已损坏".into()
 }
 
-fn window_hwnd(window: &tauri::WebviewWindow) -> isize {
+pub(crate) fn window_hwnd(window: &tauri::WebviewWindow) -> isize {
     #[cfg(windows)]
     {
         window.hwnd().map(|h| h.0 as isize).unwrap_or(0)
@@ -232,6 +238,7 @@ fn get_app_info(app: AppHandle, state: State<AppState>) -> Result<Value, String>
 
 #[tauri::command]
 fn save_config(patch: Value, app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+    let shortcuts_changed = patch.get("shortcuts").is_some();
     let (before, next_value, after) = {
         let mut store = state.config.lock().map_err(|_| lock_err())?;
         let before = store.typed();
@@ -273,19 +280,27 @@ fn save_config(patch: Value, app: AppHandle, state: State<AppState>) -> Result<V
         }
     }
 
+    if before.hide_tray != after.hide_tray {
+        tray::set_visible(&app, !after.hide_tray);
+    }
+
+    let issues = if shortcuts_changed {
+        shortcuts::register_shortcuts(&app, &state)
+    } else {
+        state
+            .shortcut_issues
+            .lock()
+            .map_err(|_| lock_err())?
+            .clone()
+    };
+
     let _ = app.emit("config-updated", next_value.clone());
-    let issues = state
-        .shortcut_issues
-        .lock()
-        .map_err(|_| lock_err())?
-        .clone();
     Ok(json!({ "config": next_value, "shortcutIssues": issues }))
 }
 
 #[tauri::command]
-fn probe_shortcut(_acc: String) -> Value {
-    // Tauri 全局快捷键插件迁移在 M1 后半段；PoC 先允许保存，避免设置页卡住。
-    json!({ "ok": true })
+fn probe_shortcut(acc: String, app: AppHandle, state: State<AppState>) -> Value {
+    shortcuts::probe_shortcut(&acc, &app, &state)
 }
 
 #[tauri::command]
@@ -328,11 +343,11 @@ fn set_pane_ai(
     Ok(value)
 }
 
-#[tauri::command]
-fn set_layout(layout: String, app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+pub(crate) fn apply_layout(layout: String, app: &AppHandle) -> Result<Value, String> {
     if !matches!(layout.as_str(), "1" | "2" | "4") {
         return Err(format!("非法布局：{layout}"));
     }
+    let state = app.state::<AppState>();
     let value = {
         let mut store = state.config.lock().map_err(|_| lock_err())?;
         store
@@ -341,8 +356,13 @@ fn set_layout(layout: String, app: AppHandle, state: State<AppState>) -> Result<
     };
     let _ = app.emit("config-updated", value.clone());
     let _ = app.emit("layout-changed", ());
-    spawn_sync_instances(app);
+    spawn_sync_instances(app.clone());
     Ok(value)
+}
+
+#[tauri::command]
+fn set_layout(layout: String, app: AppHandle) -> Result<Value, String> {
+    apply_layout(layout, &app)
 }
 
 #[tauri::command]
@@ -415,21 +435,42 @@ fn instance_action(
                 w32::shell_open(&url)?;
             }
         }
-        "reload" | "restart" => {
-            state
-                .manager
-                .lock()
-                .map_err(|_| lock_err())?
-                .close_pane(&pane_id);
-            spawn_sync_instances(app);
+        "reload" => {
+            let app_for = app.clone();
+            std::thread::spawn(move || {
+                let state = app_for.state::<AppState>();
+                let ok = state
+                    .manager
+                    .lock()
+                    .ok()
+                    .and_then(|manager| manager.reload(&pane_id).ok())
+                    .is_some();
+                if !ok {
+                    if let Ok(mut manager) = state.manager.lock() {
+                        manager.close_pane(&pane_id);
+                    }
+                    spawn_sync_instances(app_for);
+                }
+            });
+        }
+        "restart" => {
+            let app_for = app.clone();
+            std::thread::spawn(move || {
+                {
+                    let state = app_for.state::<AppState>();
+                    if let Ok(mut manager) = state.manager.lock() {
+                        manager.close_pane(&pane_id);
+                    };
+                }
+                spawn_sync_instances(app_for);
+            });
         }
         _ => return Err(format!("未知实例操作：{action}")),
     }
     Ok(())
 }
 
-#[tauri::command]
-async fn open_settings(app: AppHandle) -> Result<(), String> {
+pub(crate) async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.show();
         let _ = win.set_focus();
@@ -471,6 +512,12 @@ async fn open_settings(app: AppHandle) -> Result<(), String> {
     let _ = win.set_focus();
     Ok(())
 }
+
+#[tauri::command]
+async fn open_settings(app: AppHandle) -> Result<(), String> {
+    open_settings_window(app).await
+}
+
 #[tauri::command]
 fn check_update() -> Value {
     json!({ "status": "not-available", "current": APP_VERSION })
@@ -481,16 +528,20 @@ fn get_update_state() -> Value {
     json!({ "status": "idle", "current": APP_VERSION })
 }
 
-#[tauri::command]
-fn panel_toggle(app: AppHandle) -> Result<(), String> {
+pub(crate) fn toggle_panel_window(app: &AppHandle) -> Result<(), String> {
     let win = app
         .get_webview_window("panel")
         .ok_or_else(|| "找不到面板窗口".to_string())?;
     if win.is_visible().unwrap_or(false) {
-        hide_panel(&app)
+        hide_panel(app)
     } else {
-        show_panel(&app)
+        show_panel(app)
     }
+}
+
+#[tauri::command]
+fn panel_toggle(app: AppHandle) -> Result<(), String> {
+    toggle_panel_window(&app)
 }
 
 #[tauri::command]
@@ -804,6 +855,8 @@ pub fn run() {
                 browsers: Mutex::new(browsers),
                 browser: Mutex::new(browser),
                 shortcut_issues: Mutex::new(Vec::new()),
+                registered_shortcuts: Mutex::new(HashMap::new()),
+                shutdown_once: AtomicBool::new(false),
                 drag_base: Mutex::new(None),
                 warnings: Mutex::new(warnings),
                 auto_sync_started: AtomicBool::new(false),
@@ -826,6 +879,12 @@ pub fn run() {
                         w32::make_tool_window(hwnd, false);
                     }
                 }
+            }
+
+            shortcuts::install_panel_hook(&handle);
+            let _ = shortcuts::register_shortcuts(&handle, &state_ref);
+            if let Err(err) = tray::build_tray(&handle, &typed) {
+                eprintln!("[tray] 托盘图标初始化失败（其余功能继续）：{err}");
             }
             Ok(())
         })
@@ -865,12 +924,9 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            {
-                let state = app_handle.state::<AppState>();
-                if let Ok(mut manager) = state.manager.lock() {
-                    let _ = manager.shutdown_all_blocking(4000);
-                };
-            };
+            shortcuts::unregister_all(app_handle);
+            shortcuts::shutdown_browsers_once(app_handle);
+            w32::uninstall_panel_hook();
         }
     });
 }

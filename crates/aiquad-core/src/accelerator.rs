@@ -99,10 +99,20 @@ fn modifier_free(key: &str) -> bool {
     )
 }
 
-/// Electron accelerator 规范化的 Rust 版本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAccelerator {
+    /// 规范化后的组合键，例如 `Ctrl+Alt+K`
+    pub accelerator: String,
+    /// 规范化后的修饰键，顺序固定为 Ctrl / Alt / Shift / Super
+    pub modifiers: Vec<String>,
+    /// 规范化后的主键，例如 `K` / `Space` / `F8`
+    pub key: String,
+}
+
+/// 解析并规范化 Electron 风格的加速键。
 ///
 /// 返回 None 表示语法非法；调用方应保留用户原始值，让设置页能显示问题。
-pub fn normalize_accelerator(input: &str) -> Option<String> {
+pub fn parse_accelerator(input: &str) -> Option<ParsedAccelerator> {
     let raw = input.trim();
     if raw.is_empty() {
         return None;
@@ -134,17 +144,27 @@ pub fn normalize_accelerator(input: &str) -> Option<String> {
     }
 
     modifiers.sort_by_key(|m| ORDER.iter().position(|x| x == m).unwrap_or(usize::MAX));
-    let mut out = modifiers.join("+");
-    if !out.is_empty() {
-        out.push('+');
+    let mut accelerator = modifiers.join("+");
+    if !accelerator.is_empty() {
+        accelerator.push('+');
     }
-    out.push_str(&key);
-    Some(out)
+    accelerator.push_str(&key);
+
+    Some(ParsedAccelerator {
+        accelerator,
+        modifiers: modifiers.into_iter().map(str::to_string).collect(),
+        key,
+    })
+}
+
+/// Electron accelerator 规范化的 Rust 版本。
+pub fn normalize_accelerator(input: &str) -> Option<String> {
+    parse_accelerator(input).map(|parsed| parsed.accelerator)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_accelerator;
+    use super::{normalize_accelerator, parse_accelerator};
 
     #[test]
     fn normalizes_order_and_case() {
@@ -157,6 +177,14 @@ mod tests {
             Some("Ctrl+Shift+Space")
         );
         assert_eq!(normalize_accelerator("F8").as_deref(), Some("F8"));
+    }
+
+    #[test]
+    fn parses_modifiers_and_key_separately() {
+        let parsed = parse_accelerator("Alt+Ctrl+Space").unwrap();
+        assert_eq!(parsed.accelerator, "Ctrl+Alt+Space");
+        assert_eq!(parsed.modifiers, vec!["Ctrl", "Alt"]);
+        assert_eq!(parsed.key, "Space");
     }
 
     #[test]

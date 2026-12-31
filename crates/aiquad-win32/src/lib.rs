@@ -16,6 +16,13 @@ pub struct Insets {
     pub bottom: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelHookEvent {
+    QueryEndSession,
+    EndSession,
+    Hotkey(u32),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserWindowInfo {
     pub hwnd: isize,
@@ -65,17 +72,20 @@ mod windows_impl {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_OR,
     };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    use super::{BrowserWindowInfo, Insets, Rect};
+    use super::{BrowserWindowInfo, Insets, PanelHookEvent, Rect};
 
     fn hwnd(raw: isize) -> HWND {
         raw as HWND
@@ -119,6 +129,92 @@ mod windows_impl {
         String::from_utf16_lossy(&buf[..len.max(0) as usize])
     }
 
+    static PANEL_EVENT_CALLBACK: OnceLock<Box<dyn Fn(PanelHookEvent) + Send + Sync>> =
+        OnceLock::new();
+    static PANEL_PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static PANEL_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn panel_subclass_proc(
+        h: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if let Some(callback) = PANEL_EVENT_CALLBACK.get() {
+            match msg {
+                wm::WM_QUERYENDSESSION => {
+                    callback(PanelHookEvent::QueryEndSession);
+                    return 1;
+                }
+                wm::WM_ENDSESSION => {
+                    if wparam != 0 {
+                        callback(PanelHookEvent::EndSession);
+                    }
+                    return 0;
+                }
+                wm::WM_HOTKEY => {
+                    callback(PanelHookEvent::Hotkey(wparam as u32));
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+
+        let prev = PANEL_PREV_WNDPROC.load(Ordering::SeqCst);
+        if prev != 0 {
+            let proc: wm::WNDPROC = std::mem::transmute(prev);
+            wm::CallWindowProcW(proc, h, msg, wparam, lparam)
+        } else {
+            wm::DefWindowProcW(h, msg, wparam, lparam)
+        }
+    }
+
+    /// 给面板窗口挂子类：接管 WM_QUERYENDSESSION / WM_ENDSESSION / WM_HOTKEY。
+    ///
+    /// WM_ENDSESSION 必须同步执行完“发 WM_CLOSE 并等待浏览器落盘”再返回，不能丢到
+    /// 后台线程，否则 Windows 可能在下一次检查时直接结束进程。
+    pub fn install_panel_hook(
+        raw: isize,
+        callback: Box<dyn Fn(PanelHookEvent) + Send + Sync>,
+    ) -> bool {
+        if raw == 0 || PANEL_HOOK_HWND.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
+        if PANEL_EVENT_CALLBACK.set(callback).is_err() {
+            return false;
+        }
+        let prev = unsafe {
+            wm::SetWindowLongPtrW(
+                hwnd(raw),
+                wm::GWLP_WNDPROC,
+                panel_subclass_proc as *const () as usize as isize,
+            )
+        };
+        if prev == 0 && std::io::Error::last_os_error().raw_os_error().unwrap_or(0) != 0 {
+            return false;
+        }
+        PANEL_PREV_WNDPROC.store(prev, Ordering::SeqCst);
+        PANEL_HOOK_HWND.store(raw, Ordering::SeqCst);
+        true
+    }
+
+    pub fn uninstall_panel_hook() {
+        let raw = PANEL_HOOK_HWND.swap(0, Ordering::SeqCst);
+        let prev = PANEL_PREV_WNDPROC.swap(0, Ordering::SeqCst);
+        if raw != 0 && prev != 0 && is_window(raw) {
+            unsafe {
+                wm::SetWindowLongPtrW(hwnd(raw), wm::GWLP_WNDPROC, prev);
+            }
+        }
+    }
+
+    pub fn register_hotkey(raw: isize, id: u32, modifiers: u32, vk: u32) -> bool {
+        raw != 0 && unsafe { RegisterHotKey(hwnd(raw), id as i32, modifiers, vk) != 0 }
+    }
+
+    pub fn unregister_hotkey(raw: isize, id: u32) -> bool {
+        raw != 0 && unsafe { UnregisterHotKey(hwnd(raw), id as i32) != 0 }
+    }
     pub fn is_window(raw: isize) -> bool {
         raw != 0 && unsafe { wm::IsWindow(hwnd(raw)) != 0 }
     }
@@ -507,7 +603,18 @@ pub use windows_impl::*;
 
 #[cfg(not(windows))]
 mod fallback {
-    use super::{BrowserWindowInfo, Insets, Rect};
+    use super::{BrowserWindowInfo, Insets, PanelHookEvent, Rect};
+
+    pub fn install_panel_hook(_: isize, _: Box<dyn Fn(PanelHookEvent) + Send + Sync>) -> bool {
+        false
+    }
+    pub fn uninstall_panel_hook() {}
+    pub fn register_hotkey(_: isize, _: u32, _: u32, _: u32) -> bool {
+        false
+    }
+    pub fn unregister_hotkey(_: isize, _: u32) -> bool {
+        false
+    }
 
     pub fn is_window(_: isize) -> bool {
         false
