@@ -1,6 +1,6 @@
 {
   "productName": "AIQuad",
-  "version": "0.4.19",
+  "version": "0.5.0",
   "identifier": "com.aiquad.app",
   "build": {
     "frontendDist": "../src/renderer"
@@ -34,6 +34,24 @@
     "icon": ["../src/renderer/icon.ico"],
     "license": "GPL-2.0",
     "licenseFile": "../LICENSE",
-    "shortDescription": "AIQuad 桌面多 AI 分格面板"
+    "publisher": "WW-Ares",
+    "shortDescription": "AIQuad：Windows 多 AI 贴边面板（Tauri 2 + 真实 Chrome / Edge）",
+    "createUpdaterArtifacts": true,
+    "windows": {
+      "nsis": {
+        "installerHooks": "nsis/installer-hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI2NjBGNUI1M0ZENEYzNEQKUldSTjg5US90ZlZndGl0bnYxS2psc0x3UFFycW9OSCtudE0zMVQ5Qkd6YzhBTWM5S3grQU5TTnMK",
+      "endpoints": [
+        "https://github.com/WW-Ares/AIQuad/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

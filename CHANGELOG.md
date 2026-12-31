@@ -1,29 +1,36 @@
 # Changelog
 
-AIQuad 的版本记录，也是**发布说明的唯一源头**。GitHub Releases 上的更新说明由这里派生：
+AIQuad 的版本记录，也是 GitHub Release 发布说明的来源。`npm run generate:updater` 会从本文件抽取当前版本正文，生成 `build/release-notes.md`、`build/latest.json` 和校验和。
 
-```bash
-node scripts/release-notes.js          # 抽 package.json 里的版本，写 build/release-notes-<版本>.md
-gh release create v0.4.9 ... --notes-file build/release-notes-0.4.9.md
-```
+## [0.5.0] - 2026-12-31
 
-脚本把条目标题渲染成发布页惯用的 `## AIQuad v<版本>`（沿用 0.4.2 ~ 0.4.9 四份 Release 的既有样式），
-再拼上 [`docs/release-boilerplate.md`](../docs/release-boilerplate.md) 那段固定尾巴
-（安装 / 已知限制 / 许可证），**抽不到这一版的段落就直接退出**——版本没写进这里就发不出去。
-发版后 `node scripts/post-release-check.js` 会回查远端，确认发布页的说明确实来自这一段。
+**外壳从 Electron 切换为 Rust / Tauri 2，AI 页面继续使用真实 Chrome / Edge；主分支进入 0.5.x。**
 
-条目写法 `## [版本] - 日期`。0.4.5 与 0.4.7 是内部过程版本、没有单独发版，内容并入 0.4.6 条目。
-0.4.2 ~ 0.4.9 四段正文是从发布页既有说明回填的，与线上逐字一致（固定尾巴那几段没有回填，它们只在下面那份
-boilerplate 里维护）。
+### 外壳与架构
 
-**发布说明按「累计」写**（2026-09-15 起，规则见 [`docs/release-notes.md`](../docs/release-notes.md)）：
-发布页不逐版罗列，而是把**上一个已发布版本之后**的所有版本合并成一篇 ——
-某个版本加了功能、下一个版本又修了它，在发布页上只留一句"加了什么"。
-所以**最新那一版的条目 = 这一段区间的累计摘要**（合并、去重、按事归类），
-被并进来的旧版本条目原样留着（那是开发侧的完整履历，也是本摘要的取材来源）。
-取材：`node scripts/release-notes.js --since auto`（把区间内的旧条目原样倒到 `build/release-draft-<版本>.md`），
-合并写回本条目后再 `node scripts/release-notes.js <版本>` 生成发布页说明。
+- `main` 主线切换为 Rust/Tauri 2：`crates/aiquad-core`、`aiquad-browser`、`aiquad-win32`、`aiquad-diagnostics` 与 `src-tauri`。
+- 保留 `src/renderer` 面板/设置页 UI，通过 `bridge.js` 接入 Tauri 命令。
+- Tauri 版继续兼容 `%APPDATA%\aiquad`、`config.json` v8 与现有浏览器登录档案。
+- 移除 Electron 主线源码、`electron` / `electron-builder` / `electron-updater` / `koffi` 依赖；Electron 0.4.19 归档在 `legacy/electron-0.4.19` 分支。
 
+### 稳定性与体验
+
+- Win32 30ms 几何/Z 序看门狗、区域重施、DWM 背板/原生窗框修复、全屏覆盖门、误认领自愈与命令行档案归属校验。
+- CDP 会话自愈、链接拦截器周期回读补装、输入聚焦、页面生命周期冻结/恢复。
+- 后台分格休眠/恢复与闲置分格自动清理；GPU 启动崩溃后的粘性降级。
+- 文件日志、档案健康诊断、启动状态与浏览器 PID 诊断。
+- 设置页深色背景与无边框自绘标题栏；修复覆盖安装后出现的白框、窗口遮挡和胶囊矩形阴影。
+
+### 安装与迁移
+
+- NSIS 安装器加入旧 Electron 运行库与旧卸载项清理 hook，同时保留 `%APPDATA%\aiquad` 用户数据。
+- 0.4.x Electron 用户手动安装一次 0.5.0；0.5.0 起内置 Tauri updater，后续 `0.5.x` 使用 `latest.json` 更新。
+- 安装包包含 GPL-2.0 许可证页；仍不包含 Authenticode 代码签名证书。
+
+### 发布工程
+
+- CI 改为 Rust + Tauri NSIS 构建链；新增 `v0.5.*` tag 自动发布 workflow。
+- 新增 `npm run check:release` 与 updater `latest.json` / SHA-256 生成脚本。
 ## [0.4.19] - 2026-12-31
 
 **修复 Windows 关机时 Chrome 未完成 Cookie 落盘，导致 GPT / Gemini / Grok 等依赖 Cookie 的站点掉登录。**

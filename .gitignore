@@ -1,9 +1,8 @@
 # 依赖
 node_modules/
 
-# 构建产物
+# 构建 / 发布产物
 dist/
-dist-electron/
 build/
 out/
 release/
@@ -15,18 +14,16 @@ release/
 docs/*.png
 !docs/screenshot-*.png
 
-# 诊断工具包的产出（含对端机器的环境信息与整屏截图，只留在本地判读）
-scripts/diag-out-*/
-scripts/diag-out-*.zip
-
 # 编辑器 / IDE
 .vscode/
 .idea/
 
-# 环境变量（可能含 token）
+# 环境变量与签名私钥（可能含 token / updater key）
 .env
 .env.local
 .env.*.local
+*.key
+secrets/
 
 # 杂项
 *.log

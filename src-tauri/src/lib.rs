@@ -23,6 +23,7 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
     WebviewWindowBuilder,
 };
+use tauri_plugin_updater::UpdaterExt;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -40,6 +41,7 @@ pub struct AppState {
     auto_sync_started: AtomicBool,
     sync_running: AtomicBool,
     sync_pending: AtomicBool,
+    update_status: Mutex<Value>,
     user_data_dir: PathBuf,
     pub(crate) profiles_root: PathBuf,
 }
@@ -615,14 +617,140 @@ async fn open_settings(app: AppHandle) -> Result<(), String> {
     open_settings_window(app).await
 }
 
-#[tauri::command]
-fn check_update() -> Value {
-    json!({ "status": "not-available", "current": APP_VERSION })
+fn set_update_status(app: &AppHandle, state: &AppState, value: Value) -> Value {
+    if let Ok(mut slot) = state.update_status.lock() {
+        *slot = value.clone();
+    }
+    let _ = app.emit("update-status", value.clone());
+    value
 }
 
 #[tauri::command]
-fn get_update_state() -> Value {
-    json!({ "status": "idle", "current": APP_VERSION })
+async fn check_update(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    set_update_status(
+        &app,
+        &state,
+        json!({ "status": "checking", "current": APP_VERSION }),
+    );
+    let updater = match app.updater() {
+        Ok(updater) => updater,
+        Err(err) => {
+            return Ok(set_update_status(
+                &app,
+                &state,
+                json!({ "status": "error", "current": APP_VERSION, "message": err.to_string() }),
+            ));
+        }
+    };
+    let update = match updater.check().await {
+        Ok(Some(update)) => update,
+        Ok(None) => {
+            return Ok(set_update_status(
+                &app,
+                &state,
+                json!({ "status": "not-available", "current": APP_VERSION }),
+            ));
+        }
+        Err(err) => {
+            return Ok(set_update_status(
+                &app,
+                &state,
+                json!({ "status": "error", "current": APP_VERSION, "message": err.to_string() }),
+            ));
+        }
+    };
+
+    let version = update.version.clone();
+    set_update_status(
+        &app,
+        &state,
+        json!({
+            "status": "available",
+            "current": APP_VERSION,
+            "version": version,
+        }),
+    );
+
+    let app_chunk = app.clone();
+    let app_done = app.clone();
+    let version_chunk = version.clone();
+    let version_done = version.clone();
+    let mut transferred = 0u64;
+    let result = update
+        .download_and_install(
+            move |chunk: usize, total: Option<u64>| {
+                transferred = transferred.saturating_add(chunk as u64);
+                let percent = total
+                    .filter(|total| *total > 0)
+                    .map(|total| {
+                        ((transferred as f64 / total as f64) * 100.0)
+                            .floor()
+                            .clamp(0.0, 100.0) as u64
+                    })
+                    .unwrap_or(0);
+                let progress = json!({
+                    "status": "downloading",
+                    "current": APP_VERSION,
+                    "version": version_chunk,
+                    "percent": percent,
+                    "transferred": transferred,
+                    "total": total,
+                });
+                {
+                    let state_ref = app_chunk.state::<AppState>();
+                    if let Ok(mut slot) = state_ref.update_status.lock() {
+                        *slot = progress.clone();
+                    };
+                }
+                let _ = app_chunk.emit("update-status", progress);
+            },
+            move || {
+                let done = json!({
+                    "status": "downloaded",
+                    "current": APP_VERSION,
+                    "version": version_done,
+                });
+                {
+                    let state_ref = app_done.state::<AppState>();
+                    if let Ok(mut slot) = state_ref.update_status.lock() {
+                        *slot = done.clone();
+                    };
+                }
+                let _ = app_done.emit("update-status", done);
+            },
+        )
+        .await;
+
+    match result {
+        Ok(()) => Ok(set_update_status(
+            &app,
+            &state,
+            json!({
+                "status": "downloaded",
+                "current": APP_VERSION,
+                "version": version,
+            }),
+        )),
+        Err(err) => Ok(set_update_status(
+            &app,
+            &state,
+            json!({
+                "status": "error",
+                "current": APP_VERSION,
+                "version": version,
+                "message": err.to_string(),
+            }),
+        )),
+    }
+}
+
+#[tauri::command]
+fn get_update_state(state: State<AppState>) -> Value {
+    state
+        .update_status
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_else(|_| json!({ "status": "idle", "current": APP_VERSION }))
 }
 
 pub(crate) fn toggle_panel_window(app: &AppHandle) -> Result<(), String> {
@@ -1002,6 +1130,7 @@ pub fn run() {
     let guard_for_watcher = instance_guard.clone();
     let setup_data_dir = user_data_dir.clone();
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let (typed, warnings) = {
                 let store = config
@@ -1032,6 +1161,7 @@ pub fn run() {
                 auto_sync_started: AtomicBool::new(false),
                 sync_running: AtomicBool::new(false),
                 sync_pending: AtomicBool::new(false),
+                update_status: Mutex::new(json!({ "status": "idle", "current": APP_VERSION })),
                 user_data_dir: setup_data_dir.clone(),
                 profiles_root: profiles,
             };

@@ -255,12 +255,12 @@ function fill() {
     `AIQuad ${info?.version || '-'} · GPL-2.0 License · © 2026 WW-Ares`,
     `用户数据：${info?.userData || '-'}`,
     `浏览器档案：${info?.profiles || '-'}`,
-    `运行环境：Electron ${info?.electron || '-'} / Node ${info?.node || '-'} / Chromium ${info?.chrome || '-'}`,
+    `运行环境：Tauri 2 / Rust ${info?.rust || '-'} / ${info?.chrome || 'WebView2'}`,
   ].join('<br>')
 
   $('about-oss').innerHTML = [
     '本项目以 GPL-2.0 协议开源，源码、打包脚本和回归脚本都公开，欢迎提 issue 与 PR。',
-    '用到的开源组件：Electron（MIT，Chromium 内核与窗口管理）、koffi（MIT，直接调用 Windows API 摆放窗口）、electron-updater（MIT，自动更新）。',
+    '用到的开源组件：Tauri 2（Apache-2.0 / MIT，Rust 窗口与 IPC）、tauri-plugin-updater（Apache-2.0 / MIT，自动更新）、WebView2（Microsoft 许可，面板与设置页渲染）。',
     '隐私：纯本地运行，不做数据统计、不上传任何内容；浏览器档案与登录态都在本机的用户数据目录里。',
     '商标：各 AI 的名称与图标归各自所有者，本项目只是在同一面板里打开它们的官网，既不代理账号也不转发对话内容。',
   ].join('<br>')

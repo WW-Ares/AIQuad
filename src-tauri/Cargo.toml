@@ -27,6 +27,7 @@ dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { workspace = true, features = ["tray-icon", "image-png"] }
+tauri-plugin-updater = "=2.11.0"
 # Tauri 2.11.5 对子 crate 使用 caret 范围，Cargo 重新解析时会拉到 API 不兼容的
 # 2.12 runtime / 2.10 utils。这里显式锁定同一发布批次，Cargo.lock 只是第二道保险。
 tauri-codegen = "=2.6.3"

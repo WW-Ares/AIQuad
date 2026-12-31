@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v0.5.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run check:release
+      - run: cargo fmt --all -- --check
+      - run: cargo check --workspace --locked
+      - run: cargo test --workspace --locked
+
+      - name: Build signed Tauri NSIS installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run bundle
+
+      - name: Generate updater manifest and release notes
+        run: npm run generate:updater
+
+      - name: Verify tag and create GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tag = "v$version"
+          if ($tag -ne "${{ github.ref_name }}") {
+            throw "Tag mismatch: workflow=${{ github.ref_name }}, package=$tag"
+          }
+          $installer = "target/release/bundle/nsis/AIQuad_${version}_x64-setup.exe"
+          gh release create $tag $installer "$installer.sig" build/latest.json build/SHA256SUMS.txt --title "AIQuad $tag" --notes-file build/release-notes.md --latest
