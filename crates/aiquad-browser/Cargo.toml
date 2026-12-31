@@ -1,0 +1,17 @@
+[package]
+name = "aiquad-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+aiquad-core = { path = "../aiquad-core" }
+aiquad-win32 = { path = "../aiquad-win32" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true

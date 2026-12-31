@@ -1,0 +1,594 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Insets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserWindowInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub title: String,
+    pub rect: Rect,
+}
+
+/// 同目录临时文件 + fsync + rename；失败时清掉临时文件，保留原文件。
+pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data".into());
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.aiquad-{}-{stamp}.tmp",
+        std::process::id()
+    ));
+
+    let result = (|| {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_OR,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    use super::{BrowserWindowInfo, Insets, Rect};
+
+    fn hwnd(raw: isize) -> HWND {
+        raw as HWND
+    }
+
+    unsafe extern "system" fn collect_window(h: HWND, lparam: LPARAM) -> i32 {
+        let list = &mut *(lparam as *mut Vec<HWND>);
+        list.push(h);
+        1
+    }
+
+    fn collect_top_level() -> Vec<HWND> {
+        let mut out: Vec<HWND> = Vec::new();
+        unsafe {
+            wm::EnumWindows(Some(collect_window), (&mut out as *mut Vec<HWND>) as LPARAM);
+        }
+        out
+    }
+
+    fn collect_children(parent: HWND) -> Vec<HWND> {
+        let mut out: Vec<HWND> = Vec::new();
+        unsafe {
+            wm::EnumChildWindows(
+                parent,
+                Some(collect_window),
+                (&mut out as *mut Vec<HWND>) as LPARAM,
+            );
+        }
+        out
+    }
+
+    fn class_name(h: HWND) -> String {
+        let mut buf = [0u16; 256];
+        let len = unsafe { wm::GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..len.max(0) as usize])
+    }
+
+    fn window_title(h: HWND) -> String {
+        let mut buf = [0u16; 512];
+        let len = unsafe { wm::GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..len.max(0) as usize])
+    }
+
+    pub fn is_window(raw: isize) -> bool {
+        raw != 0 && unsafe { wm::IsWindow(hwnd(raw)) != 0 }
+    }
+
+    pub fn is_window_visible(raw: isize) -> bool {
+        raw != 0 && unsafe { wm::IsWindowVisible(hwnd(raw)) != 0 }
+    }
+
+    pub fn get_window_rect(raw: isize) -> Option<Rect> {
+        if raw == 0 {
+            return None;
+        }
+        let mut rect = RECT::default();
+        let ok = unsafe { wm::GetWindowRect(hwnd(raw), &mut rect) };
+        (ok != 0).then(|| Rect {
+            x: rect.left,
+            y: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        })
+    }
+
+    /// Chromium 的网页内容子窗口 `Chrome_RenderWidgetHostHWND` 决定了 viewport 的真实内衬。
+    pub fn chrome_content_insets(raw: isize) -> Option<Insets> {
+        if raw == 0 {
+            return None;
+        }
+        let parent_rect = get_window_rect(raw)?;
+        let parent = hwnd(raw);
+        let mut best: Option<Rect> = None;
+
+        for child in collect_children(parent) {
+            if class_name(child) != "Chrome_RenderWidgetHostHWND" {
+                continue;
+            }
+            if unsafe { wm::IsWindowVisible(child) } == 0 {
+                continue;
+            }
+            let mut r = RECT::default();
+            if unsafe { wm::GetWindowRect(child, &mut r) } == 0 {
+                continue;
+            }
+            let rect = Rect {
+                x: r.left,
+                y: r.top,
+                width: r.right - r.left,
+                height: r.bottom - r.top,
+            };
+            if rect.width <= 0 || rect.height <= 0 {
+                continue;
+            }
+            let area = i64::from(rect.width) * i64::from(rect.height);
+            let best_area = best
+                .map(|b| i64::from(b.width) * i64::from(b.height))
+                .unwrap_or(-1);
+            if area > best_area {
+                best = Some(rect);
+            }
+        }
+
+        let child = best?;
+        let insets = Insets {
+            left: child.x - parent_rect.x,
+            top: child.y - parent_rect.y,
+            right: (parent_rect.x + parent_rect.width) - (child.x + child.width),
+            bottom: (parent_rect.y + parent_rect.height) - (child.y + child.height),
+        };
+        Some(insets)
+    }
+
+    pub fn list_browser_windows() -> Vec<BrowserWindowInfo> {
+        let mut out = Vec::new();
+        for h in collect_top_level() {
+            if class_name(h) != "Chrome_WidgetWin_1" {
+                continue;
+            }
+            let raw = h as isize;
+            if chrome_content_insets(raw).is_none() {
+                continue;
+            }
+            let Some(rect) = get_window_rect(raw) else {
+                continue;
+            };
+            if rect.width < 200 || rect.height < 150 {
+                continue;
+            }
+            let mut pid = 0u32;
+            unsafe {
+                wm::GetWindowThreadProcessId(h, &mut pid);
+            }
+            out.push(BrowserWindowInfo {
+                hwnd: raw,
+                pid,
+                title: window_title(h),
+                rect,
+            });
+        }
+        out
+    }
+
+    pub fn make_tool_window(raw: isize, refresh: bool) -> bool {
+        if raw == 0 {
+            return false;
+        }
+        let h = hwnd(raw);
+        let before = unsafe { wm::GetWindowLongPtrW(h, wm::GWL_EXSTYLE) };
+        let after = (before & !(wm::WS_EX_APPWINDOW as isize)) | wm::WS_EX_TOOLWINDOW as isize;
+        if after == before {
+            return true;
+        }
+        unsafe {
+            wm::SetWindowLongPtrW(h, wm::GWL_EXSTYLE, after);
+        }
+        if refresh {
+            refresh_frame(h);
+        }
+        true
+    }
+
+    pub fn strip_window_frame(raw: isize) -> bool {
+        if raw == 0 {
+            return false;
+        }
+        let h = hwnd(raw);
+        let before = unsafe { wm::GetWindowLongPtrW(h, wm::GWL_STYLE) };
+        let mask = (wm::WS_CAPTION
+            | wm::WS_THICKFRAME
+            | wm::WS_MINIMIZEBOX
+            | wm::WS_MAXIMIZEBOX
+            | wm::WS_SYSMENU) as isize;
+        let after = before & !mask;
+        if after == before {
+            return false;
+        }
+        unsafe {
+            wm::SetWindowLongPtrW(h, wm::GWL_STYLE, after);
+            refresh_frame(h);
+        }
+        true
+    }
+
+    fn refresh_frame(h: HWND) {
+        unsafe {
+            wm::SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                wm::SWP_NOMOVE
+                    | wm::SWP_NOSIZE
+                    | wm::SWP_NOZORDER
+                    | wm::SWP_NOACTIVATE
+                    | wm::SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    pub fn set_window_topmost(raw: isize, topmost: bool, insert_below_raw: Option<isize>) {
+        if raw == 0 {
+            return;
+        }
+        let after = if let Some(below) = insert_below_raw.filter(|h| *h != 0) {
+            hwnd(below)
+        } else if topmost {
+            wm::HWND_TOPMOST
+        } else {
+            wm::HWND_NOTOPMOST
+        };
+        unsafe {
+            wm::SetWindowPos(
+                hwnd(raw),
+                after,
+                0,
+                0,
+                0,
+                0,
+                wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// 同步移动 + 改尺寸 + 调整 Z 序。跨进程调用不带 ASYNC，避免 Chrome 丢弃位置更新。
+    pub fn place_window(
+        raw: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        topmost: bool,
+        insert_below_raw: Option<isize>,
+        show: bool,
+    ) {
+        if raw == 0 {
+            return;
+        }
+        let after = if let Some(below) = insert_below_raw.filter(|h| *h != 0) {
+            hwnd(below)
+        } else if topmost {
+            wm::HWND_TOPMOST
+        } else {
+            wm::HWND_NOTOPMOST
+        };
+        let mut flags = wm::SWP_NOACTIVATE;
+        if show {
+            flags |= wm::SWP_SHOWWINDOW;
+        }
+        unsafe {
+            wm::SetWindowPos(hwnd(raw), after, x, y, width.max(1), height.max(1), flags);
+        }
+    }
+
+    pub fn show_window(raw: isize, show: bool) {
+        if raw == 0 {
+            return;
+        }
+        unsafe {
+            wm::ShowWindow(
+                hwnd(raw),
+                if show {
+                    wm::SW_SHOWNOACTIVATE
+                } else {
+                    wm::SW_HIDE
+                },
+            );
+        }
+    }
+
+    pub fn focus_window(raw: isize) {
+        if raw == 0 {
+            return;
+        }
+        let h = hwnd(raw);
+        unsafe {
+            wm::ShowWindow(h, wm::SW_SHOW);
+            wm::BringWindowToTop(h);
+            wm::SetForegroundWindow(h);
+        }
+    }
+
+    pub fn post_close(raw: isize) -> bool {
+        if raw == 0 {
+            return false;
+        }
+        unsafe { wm::PostMessageW(hwnd(raw), wm::WM_CLOSE, 0, 0) != 0 }
+    }
+
+    fn make_region(rect: &Rect, radius: i32) -> *mut core::ffi::c_void {
+        let x1 = rect.x;
+        let y1 = rect.y;
+        let x2 = rect.x + rect.width;
+        let y2 = rect.y + rect.height;
+        let rad = radius.max(0);
+        unsafe {
+            if rad > 0 {
+                CreateRoundRectRgn(x1, y1, x2 + 1, y2 + 1, rad * 2, rad * 2)
+            } else {
+                CreateRectRgn(x1, y1, x2, y2)
+            }
+        }
+    }
+
+    /// 设置窗口区域：base 为基础区域，subtract 从其中挖掉，add 再加回来。
+    ///
+    /// 面板用它把分格区域挖穿（鼠标落到真实 Chrome），浏览器窗口用它裁掉标签栏/地址栏。
+    /// 传 None 恢复完整窗口。
+    pub fn set_region(
+        raw: isize,
+        base: Option<Rect>,
+        subtract: &[Rect],
+        add: &[Rect],
+        radius: i32,
+    ) -> bool {
+        if raw == 0 {
+            return false;
+        }
+        let h = hwnd(raw);
+        let Some(base) = base.filter(|r| r.width >= 1 && r.height >= 1) else {
+            unsafe {
+                return SetWindowRgn(h, std::ptr::null_mut(), 1) != 0;
+            }
+        };
+
+        let dest = make_region(&base, radius);
+        if dest.is_null() {
+            return false;
+        }
+
+        for r in subtract.iter().filter(|r| r.width >= 1 && r.height >= 1) {
+            let hole = make_region(r, 0);
+            if hole.is_null() {
+                continue;
+            }
+            unsafe {
+                CombineRgn(dest, dest, hole, RGN_DIFF);
+                DeleteObject(hole);
+            }
+        }
+        for r in add.iter().filter(|r| r.width >= 1 && r.height >= 1) {
+            let extra = make_region(r, 0);
+            if extra.is_null() {
+                continue;
+            }
+            unsafe {
+                CombineRgn(dest, dest, extra, RGN_OR);
+                DeleteObject(extra);
+            }
+        }
+
+        let ok = unsafe { SetWindowRgn(h, dest, 1) != 0 };
+        if !ok {
+            unsafe {
+                DeleteObject(dest);
+            }
+        }
+        ok
+    }
+
+    pub fn set_panel_input_region(
+        panel_raw: isize,
+        width: i32,
+        height: i32,
+        pane_holes: &[Rect],
+        widgets: &[Rect],
+    ) -> bool {
+        set_region(
+            panel_raw,
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }),
+            pane_holes,
+            widgets,
+            0,
+        )
+    }
+
+    pub fn shell_open(target: &str) -> Result<(), String> {
+        let op: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file: Vec<u16> = OsStr::new(target)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                wm::SW_SHOWNORMAL,
+            )
+        };
+        if result as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW 失败（code {}）", result as isize))
+        }
+    }
+
+    pub fn process_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(h, &mut code) != 0;
+            CloseHandle(h);
+            ok && code == 259
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use windows_impl::*;
+
+#[cfg(not(windows))]
+mod fallback {
+    use super::{BrowserWindowInfo, Insets, Rect};
+
+    pub fn is_window(_: isize) -> bool {
+        false
+    }
+    pub fn is_window_visible(_: isize) -> bool {
+        false
+    }
+    pub fn get_window_rect(_: isize) -> Option<Rect> {
+        None
+    }
+    pub fn chrome_content_insets(_: isize) -> Option<Insets> {
+        None
+    }
+    pub fn list_browser_windows() -> Vec<BrowserWindowInfo> {
+        Vec::new()
+    }
+    pub fn make_tool_window(_: isize, _: bool) -> bool {
+        false
+    }
+    pub fn strip_window_frame(_: isize) -> bool {
+        false
+    }
+    pub fn set_window_topmost(_: isize, _: bool, _: Option<isize>) {}
+    pub fn place_window(
+        _: isize,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: bool,
+        _: Option<isize>,
+        _: bool,
+    ) {
+    }
+    pub fn show_window(_: isize, _: bool) {}
+    pub fn focus_window(_: isize) {}
+    pub fn post_close(_: isize) -> bool {
+        false
+    }
+    pub fn set_region(_: isize, _: Option<Rect>, _: &[Rect], _: &[Rect], _: i32) -> bool {
+        false
+    }
+    pub fn set_panel_input_region(_: isize, _: i32, _: i32, _: &[Rect], _: &[Rect]) -> bool {
+        false
+    }
+    pub fn shell_open(_: &str) -> Result<(), String> {
+        Err("仅支持 Windows".into())
+    }
+    pub fn process_alive(_: u32) -> bool {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub use fallback::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "aiquad-win32-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        write_file_atomic(&file, b"one").unwrap();
+        write_file_atomic(&file, b"two").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

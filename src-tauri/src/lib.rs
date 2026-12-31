@@ -1,0 +1,899 @@
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use aiquad_browser::proxy::resolve_proxy_server;
+use aiquad_browser::{detect_browsers, pick_browser, BrowserInfo, BrowserManager, PanelGeometry};
+use aiquad_core::{default_user_data_dir, profiles_root, AppConfig, ConfigStore, PaneRect, Rect};
+use aiquad_diagnostics::{build_diagnostics_value, clear_profile_cache, scan_profile_cache};
+use aiquad_win32 as w32;
+use serde_json::{json, Value};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
+    WebviewWindowBuilder,
+};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub struct AppState {
+    config: Mutex<ConfigStore>,
+    manager: Mutex<BrowserManager>,
+    browsers: Mutex<Vec<BrowserInfo>>,
+    browser: Mutex<Option<BrowserInfo>>,
+    shortcut_issues: Mutex<Vec<Value>>,
+    drag_base: Mutex<Option<(i32, i32, f64)>>,
+    warnings: Mutex<Vec<String>>,
+    auto_sync_started: AtomicBool,
+    sync_lock: Mutex<()>,
+    user_data_dir: PathBuf,
+    profiles_root: PathBuf,
+}
+
+fn lock_err() -> String {
+    "内部状态锁已损坏".into()
+}
+
+fn window_hwnd(window: &tauri::WebviewWindow) -> isize {
+    #[cfg(windows)]
+    {
+        window.hwnd().map(|h| h.0 as isize).unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        0
+    }
+}
+
+fn select_monitor(app: &AppHandle) -> Result<tauri::Monitor, String> {
+    let primary = app.primary_monitor().map_err(|e| e.to_string())?;
+    let monitors = app.available_monitors().map_err(|e| e.to_string())?;
+    let want_secondary = std::env::var("AIQUAD_POC_MONITOR")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "secondary" | "2"))
+        .unwrap_or(false);
+    if want_secondary {
+        if let Some(p) = primary.as_ref() {
+            if let Some(sec) = monitors
+                .iter()
+                .find(|m| m.position() != p.position() || m.size() != p.size())
+            {
+                return Ok(sec.clone());
+            }
+        }
+    }
+    primary
+        .or_else(|| monitors.into_iter().next())
+        .ok_or_else(|| "没有可用显示器".to_string())
+}
+
+fn apply_panel_bounds(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
+    let win = app
+        .get_webview_window("panel")
+        .ok_or_else(|| "找不到面板窗口".to_string())?;
+    let monitor = select_monitor(app)?;
+    let area = monitor.work_area();
+    let ratio = cfg.window_width_ratio.clamp(0.15, 0.9);
+    let min_width = (320.0 * monitor.scale_factor()).round() as u32;
+    let width = ((area.size.width as f64 * ratio).round() as u32)
+        .max(min_width)
+        .min(area.size.width);
+    let height = area.size.height;
+    let x = if cfg.position == "left" {
+        area.position.x
+    } else {
+        area.position.x + area.size.width.saturating_sub(width) as i32
+    };
+    win.set_size(PhysicalSize::new(width, height))
+        .map_err(|e| e.to_string())?;
+    win.set_position(PhysicalPosition::new(x, area.position.y))
+        .map_err(|e| e.to_string())?;
+    win.set_always_on_top(cfg.always_on_top)
+        .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        let hwnd = window_hwnd(&win);
+        if hwnd != 0 {
+            w32::make_tool_window(hwnd, false);
+        }
+    }
+    Ok(())
+}
+
+fn sync_panel_geometry(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let win = app
+        .get_webview_window("panel")
+        .ok_or_else(|| "找不到面板窗口".to_string())?;
+    let pos = win.inner_position().map_err(|e| e.to_string())?;
+    let size = win.inner_size().map_err(|e| e.to_string())?;
+    let scale = win.scale_factor().map_err(|e| e.to_string())?;
+    let topmost = state
+        .config
+        .lock()
+        .map_err(|_| lock_err())?
+        .typed()
+        .always_on_top;
+    let mut manager = state.manager.lock().map_err(|_| lock_err())?;
+    manager.set_panel(PanelGeometry {
+        x: pos.x,
+        y: pos.y,
+        width: size.width as i32,
+        height: size.height as i32,
+        scale,
+        hwnd: window_hwnd(&win),
+        topmost,
+    });
+    Ok(())
+}
+
+fn refresh_browser_selection(state: &AppState) -> Result<(), String> {
+    let cfg = state.config.lock().map_err(|_| lock_err())?.typed();
+    let detected = detect_browsers();
+    let picked = pick_browser(&cfg.browser_preference, &cfg.custom_browser_path);
+    *state.browsers.lock().map_err(|_| lock_err())? = detected;
+    *state.browser.lock().map_err(|_| lock_err())? = picked;
+    Ok(())
+}
+
+fn spawn_sync_instances(app: AppHandle) {
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let Ok(_guard) = state.sync_lock.lock() else {
+            return;
+        };
+        let cfg = match state.config.lock() {
+            Ok(c) => c.typed(),
+            Err(_) => return,
+        };
+        let browser = match state.browser.lock() {
+            Ok(b) => b.clone(),
+            Err(_) => return,
+        };
+        let list = match state.manager.lock() {
+            Ok(mut mgr) => match mgr.sync_instances(browser.as_ref(), &cfg) {
+                Ok(list) => list,
+                Err(_) => mgr.list(),
+            },
+            Err(_) => return,
+        };
+        let _ = app.emit("instances-updated", list);
+    });
+}
+
+fn show_panel(app: &AppHandle) -> Result<(), String> {
+    let win = app
+        .get_webview_window("panel")
+        .ok_or_else(|| "找不到面板窗口".to_string())?;
+    let state = app.state::<AppState>();
+    state
+        .manager
+        .lock()
+        .map_err(|_| lock_err())?
+        .set_suppressed(false);
+    win.show().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        let hwnd = window_hwnd(&win);
+        if hwnd != 0 {
+            w32::make_tool_window(hwnd, false);
+        }
+    }
+    sync_panel_geometry(app, &state)?;
+    let _ = app.emit("panel-shown", ());
+    spawn_sync_instances(app.clone());
+    Ok(())
+}
+
+fn hide_panel(app: &AppHandle) -> Result<(), String> {
+    let win = app
+        .get_webview_window("panel")
+        .ok_or_else(|| "找不到面板窗口".to_string())?;
+    let state = app.state::<AppState>();
+    win.hide().map_err(|e| e.to_string())?;
+    state
+        .manager
+        .lock()
+        .map_err(|_| lock_err())?
+        .set_suppressed(true);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_config(state: State<AppState>) -> Result<Value, String> {
+    Ok(state.config.lock().map_err(|_| lock_err())?.data().clone())
+}
+
+#[tauri::command]
+fn get_app_info(app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+    let browser = state.browser.lock().map_err(|_| lock_err())?.clone();
+    let browsers = state.browsers.lock().map_err(|_| lock_err())?.clone();
+    let screen_width = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| (m.work_area().size.width as f64 / m.scale_factor()).round() as u32)
+        .unwrap_or(0);
+    Ok(json!({
+        "version": APP_VERSION,
+        "shell": "tauri-2-poc",
+        "userData": state.user_data_dir.to_string_lossy(),
+        "profiles": state.profiles_root.to_string_lossy(),
+        "browser": browser,
+        "browsers": browsers,
+        "screenWidth": screen_width,
+        "electron": "-",
+        "node": "-",
+        "chrome": "WebView2",
+        "rust": "1.98+"
+    }))
+}
+
+#[tauri::command]
+fn save_config(patch: Value, app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+    let (before, next_value, after) = {
+        let mut store = state.config.lock().map_err(|_| lock_err())?;
+        let before = store.typed();
+        let next_value = store.update(patch).map_err(|e| e.to_string())?;
+        let after = store.typed();
+        (before, next_value, after)
+    };
+
+    let browser_changed = before.browser_preference != after.browser_preference
+        || before.custom_browser_path != after.custom_browser_path;
+    if browser_changed {
+        refresh_browser_selection(&state)?;
+    }
+
+    if before.always_on_top != after.always_on_top {
+        if let Some(win) = app.get_webview_window("panel") {
+            let _ = win.set_always_on_top(after.always_on_top);
+        }
+        sync_panel_geometry(&app, &state)?;
+    }
+
+    if before.position != after.position
+        || (before.window_width_ratio - after.window_width_ratio).abs() > f64::EPSILON
+    {
+        apply_panel_bounds(&app, &after)?;
+        sync_panel_geometry(&app, &state)?;
+    }
+
+    let needs_restart = before.proxy.mode != after.proxy.mode
+        || before.proxy.host != after.proxy.host
+        || before.proxy.port != after.proxy.port
+        || before.window_mode != after.window_mode
+        || before.shared_session != after.shared_session
+        || before.keep_background_active != after.keep_background_active
+        || browser_changed;
+    if needs_restart {
+        if let Ok(mut manager) = state.manager.lock() {
+            manager.shutdown_all_blocking(4000);
+        }
+    }
+
+    let _ = app.emit("config-updated", next_value.clone());
+    let issues = state
+        .shortcut_issues
+        .lock()
+        .map_err(|_| lock_err())?
+        .clone();
+    Ok(json!({ "config": next_value, "shortcutIssues": issues }))
+}
+
+#[tauri::command]
+fn probe_shortcut(_acc: String) -> Value {
+    // Tauri 全局快捷键插件迁移在 M1 后半段；PoC 先允许保存，避免设置页卡住。
+    json!({ "ok": true })
+}
+
+#[tauri::command]
+fn shortcut_issues(state: State<AppState>) -> Result<Vec<Value>, String> {
+    Ok(state
+        .shortcut_issues
+        .lock()
+        .map_err(|_| lock_err())?
+        .clone())
+}
+
+#[tauri::command]
+fn set_pane_ai(
+    pane_id: String,
+    ai_id: String,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<Value, String> {
+    let value = {
+        let mut store = state.config.lock().map_err(|_| lock_err())?;
+        let mut panes = store
+            .data()
+            .get("panes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for pane in &mut panes {
+            if pane.get("id").and_then(Value::as_str) == Some(pane_id.as_str()) {
+                if let Some(obj) = pane.as_object_mut() {
+                    obj.insert("aiId".into(), Value::String(ai_id.clone()));
+                }
+            }
+        }
+        store
+            .update(json!({ "panes": panes }))
+            .map_err(|e| e.to_string())?
+    };
+    let _ = app.emit("config-updated", value.clone());
+    spawn_sync_instances(app);
+    Ok(value)
+}
+
+#[tauri::command]
+fn set_layout(layout: String, app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+    if !matches!(layout.as_str(), "1" | "2" | "4") {
+        return Err(format!("非法布局：{layout}"));
+    }
+    let value = {
+        let mut store = state.config.lock().map_err(|_| lock_err())?;
+        store
+            .update(json!({ "layout": layout }))
+            .map_err(|e| e.to_string())?
+    };
+    let _ = app.emit("config-updated", value.clone());
+    let _ = app.emit("layout-changed", ());
+    spawn_sync_instances(app);
+    Ok(value)
+}
+
+#[tauri::command]
+fn pane_rects(rects: Vec<PaneRect>, app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    sync_panel_geometry(&app, &state)?;
+    state
+        .manager
+        .lock()
+        .map_err(|_| lock_err())?
+        .set_rects(rects);
+    if !state.auto_sync_started.swap(true, Ordering::SeqCst) {
+        spawn_sync_instances(app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn pane_occlude(
+    pane_id: String,
+    on: bool,
+    hole: Option<Rect>,
+    state: State<AppState>,
+) -> Result<(), String> {
+    state
+        .manager
+        .lock()
+        .map_err(|_| lock_err())?
+        .set_occluded(&pane_id, on, hole);
+    Ok(())
+}
+
+#[tauri::command]
+fn instance_action(
+    pane_id: String,
+    action: String,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    match action.as_str() {
+        "focus" => {
+            state
+                .manager
+                .lock()
+                .map_err(|_| lock_err())?
+                .focus(&pane_id);
+        }
+        "open-profile" => {
+            let dir = state
+                .manager
+                .lock()
+                .map_err(|_| lock_err())?
+                .get(&pane_id)
+                .map(|i| i.profile_dir.clone());
+            if let Some(dir) = dir {
+                w32::shell_open(&dir.to_string_lossy())?;
+            }
+        }
+        "open-external" => {
+            let cfg = state.config.lock().map_err(|_| lock_err())?.typed();
+            let url = cfg
+                .panes
+                .iter()
+                .find(|p| p.id == pane_id)
+                .and_then(|p| cfg.ai_list.iter().find(|a| a.id == p.ai_id))
+                .map(|a| a.url.clone());
+            if let Some(url) = url {
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err("只允许打开 http/https 链接".into());
+                }
+                w32::shell_open(&url)?;
+            }
+        }
+        "reload" | "restart" => {
+            state
+                .manager
+                .lock()
+                .map_err(|_| lock_err())?
+                .close_pane(&pane_id);
+            spawn_sync_instances(app);
+        }
+        _ => return Err(format!("未知实例操作：{action}")),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_settings(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+
+    // 必须走 async 命令：同步命令在 Tauri 主线程执行，Windows 上再创建 WebView2
+    // 窗口会和事件循环互相等待，表现为设置窗口停在 about:blank、主线程卡住。
+    let monitor = app
+        .get_webview_window("panel")
+        .and_then(|p| p.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten());
+
+    let win = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
+        .title("AIQuad 设置")
+        .inner_size(800.0, 760.0)
+        .min_inner_size(680.0, 560.0)
+        .resizable(true)
+        .visible(false)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(m) = monitor {
+        let scale = m.scale_factor().max(0.1);
+        let area = m.work_area();
+        let w = ((800.0 * scale).round() as u32)
+            .max(((680.0 * scale).round() as u32).min(area.size.width))
+            .min(area.size.width);
+        let h = ((760.0 * scale).round() as u32)
+            .max(((560.0 * scale).round() as u32).min(area.size.height))
+            .min(area.size.height);
+        let x = area.position.x + area.size.width.saturating_sub(w) as i32 / 2;
+        let y = area.position.y + area.size.height.saturating_sub(h) as i32 / 2;
+        let _ = win.set_size(PhysicalSize::new(w, h));
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    }
+
+    win.show().map_err(|e| e.to_string())?;
+    let _ = win.set_focus();
+    Ok(())
+}
+#[tauri::command]
+fn check_update() -> Value {
+    json!({ "status": "not-available", "current": APP_VERSION })
+}
+
+#[tauri::command]
+fn get_update_state() -> Value {
+    json!({ "status": "idle", "current": APP_VERSION })
+}
+
+#[tauri::command]
+fn panel_toggle(app: AppHandle) -> Result<(), String> {
+    let win = app
+        .get_webview_window("panel")
+        .ok_or_else(|| "找不到面板窗口".to_string())?;
+    if win.is_visible().unwrap_or(false) {
+        hide_panel(&app)
+    } else {
+        show_panel(&app)
+    }
+}
+
+#[tauri::command]
+fn panel_hide(app: AppHandle) -> Result<(), String> {
+    hide_panel(&app)
+}
+
+#[tauri::command]
+fn panel_drag_start(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    let win = app
+        .get_webview_window("panel")
+        .ok_or_else(|| "找不到面板窗口".to_string())?;
+    let pos = win.outer_position().map_err(|e| e.to_string())?;
+    let scale = win.scale_factor().map_err(|e| e.to_string())?;
+    *state.drag_base.lock().map_err(|_| lock_err())? = Some((pos.x, pos.y, scale));
+    Ok(())
+}
+
+#[tauri::command]
+fn panel_drag_move(dx: f64, dy: f64, app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    let Some((bx, by, scale)) = *state.drag_base.lock().map_err(|_| lock_err())? else {
+        return Ok(());
+    };
+    let win = app
+        .get_webview_window("panel")
+        .ok_or_else(|| "找不到面板窗口".to_string())?;
+    let nx = bx + (dx * scale).round() as i32;
+    let ny = by + (dy * scale).round() as i32;
+    win.set_position(PhysicalPosition::new(nx, ny))
+        .map_err(|e| e.to_string())?;
+    sync_panel_geometry(&app, &state)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn panel_drag_end(state: State<AppState>) -> Result<(), String> {
+    *state.drag_base.lock().map_err(|_| lock_err())? = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn mouse_passthrough(through: bool, state: State<AppState>) -> Result<(), String> {
+    state
+        .manager
+        .lock()
+        .map_err(|_| lock_err())?
+        .set_passthrough(through);
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_instances(app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+    let list = state.manager.lock().map_err(|_| lock_err())?.list();
+    spawn_sync_instances(app);
+    Ok(json!(list))
+}
+
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    w32::shell_open(&path)
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("只允许打开 http/https 链接".into());
+    }
+    w32::shell_open(&url)
+}
+
+#[tauri::command]
+fn get_cache_stats(state: State<AppState>) -> Value {
+    let stat = scan_profile_cache(&state.profiles_root);
+    serde_json::to_value(stat).unwrap_or(Value::Null)
+}
+
+#[tauri::command]
+fn clear_cache(state: State<AppState>) -> Value {
+    let result = clear_profile_cache(&state.profiles_root);
+    serde_json::to_value(result).unwrap_or(Value::Null)
+}
+
+#[tauri::command]
+fn set_always_on_top(value: bool, app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    let next = {
+        let mut store = state.config.lock().map_err(|_| lock_err())?;
+        store
+            .update(json!({ "alwaysOnTop": value }))
+            .map_err(|e| e.to_string())?
+    };
+    if let Some(win) = app.get_webview_window("panel") {
+        let _ = win.set_always_on_top(value);
+    }
+    sync_panel_geometry(&app, &state)?;
+    let _ = app.emit("config-updated", next);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_diagnostics(app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+    let cfg = state.config.lock().map_err(|_| lock_err())?.typed();
+    let browser = serde_json::to_value(state.browser.lock().map_err(|_| lock_err())?.clone())
+        .unwrap_or(Value::Null);
+    let browsers = serde_json::to_value(state.browsers.lock().map_err(|_| lock_err())?.clone())
+        .unwrap_or(Value::Null);
+    let instances = serde_json::to_value(state.manager.lock().map_err(|_| lock_err())?.list())
+        .unwrap_or(Value::Null);
+    let warnings = state.warnings.lock().map_err(|_| lock_err())?.clone();
+    let config_summary = json!({
+        "sharedSession": cfg.shared_session,
+        "layout": cfg.layout,
+        "hibernateBackground": cfg.hibernate_background,
+        "keepBackgroundActive": cfg.keep_background_active,
+        "paneCleanup": cfg.pane_cleanup,
+        "paneCleanupDelayMin": cfg.pane_cleanup_delay_min,
+        "cacheCleanup": cfg.cache_cleanup,
+        "windowMode": cfg.window_mode,
+    });
+    let _ = app;
+    Ok(build_diagnostics_value(
+        APP_VERSION,
+        &state.user_data_dir.to_string_lossy(),
+        &state.profiles_root.to_string_lossy(),
+        browser,
+        browsers,
+        config_summary,
+        instances,
+        &warnings,
+    ))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let encoded = base64_encode(text.as_bytes());
+        let script = format!(
+            "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')) | Set-Clipboard"
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            return Ok(());
+        }
+        return Err(format!(
+            "Set-Clipboard 退出码 {}",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("仅支持 Windows".into())
+    }
+}
+
+#[tauri::command]
+fn copy_text(text: String) -> Result<(), String> {
+    copy_to_clipboard(&text)
+}
+
+#[tauri::command]
+fn test_proxy(proxy: Value, url: String) -> Value {
+    let started = Instant::now();
+    let parsed = serde_json::from_value::<aiquad_core::ProxyConfig>(proxy).ok();
+    let target = parsed
+        .as_ref()
+        .and_then(resolve_proxy_server)
+        .map(|p| (p.host, p.port.parse::<u16>().unwrap_or(0)))
+        .or_else(|| parse_url_host_port(&url))
+        .unwrap_or_default();
+    if target.0.is_empty() || target.1 == 0 {
+        return json!({
+            "ok": false,
+            "ms": started.elapsed().as_millis(),
+            "error": "代理地址或测试 URL 无效"
+        });
+    }
+    let addr_text = format!("{}:{}", target.0, target.1);
+    let result = addr_text
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())
+        .and_then(|mut addrs| {
+            addrs
+                .next()
+                .ok_or_else(|| "地址无法解析".to_string())
+                .and_then(|addr| {
+                    TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+        });
+    match result {
+        Ok(()) => json!({
+            "ok": true,
+            "ms": started.elapsed().as_millis(),
+            "via": addr_text,
+            "detail": "TCP 连接成功（Tauri PoC 基础探测）"
+        }),
+        Err(err) => json!({
+            "ok": false,
+            "ms": started.elapsed().as_millis(),
+            "via": addr_text,
+            "error": err
+        }),
+    }
+}
+
+fn parse_url_host_port(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        let host = host_port[1..end].to_string();
+        let port = host_port[end + 1..]
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return Some((host, port));
+    }
+    if let Some((host, port)) = host_port.rsplit_once(':') {
+        if let Ok(port) = port.parse::<u16>() {
+            return Some((host.to_string(), port));
+        }
+    }
+    Some((host_port.to_string(), default_port))
+}
+
+#[tauri::command]
+fn get_version() -> &'static str {
+    APP_VERSION
+}
+
+/// 无窗口自检：给 PoC 一个不占用屏幕、也不读取真实用户档案的验证入口。
+pub fn self_test() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("aiquad-tauri-selftest-{}", std::process::id()));
+    let store = ConfigStore::open_file(dir.join("config.json")).map_err(|e| e.to_string())?;
+    let cfg = store.typed();
+    let browsers = detect_browsers();
+    let picked = pick_browser(&cfg.browser_preference, &cfg.custom_browser_path);
+    let report = json!({
+        "version": APP_VERSION,
+        "shell": "tauri-2-poc",
+        "configVersion": cfg.version,
+        "layout": cfg.layout,
+        "windowMode": cfg.window_mode,
+        "browsers": browsers,
+        "pickedBrowser": picked,
+        "profilesRoot": profiles_root(&dir).to_string_lossy(),
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+pub fn run() {
+    let app = tauri::Builder::default()
+        .setup(|app| {
+            let user_data_dir = default_user_data_dir();
+            let profiles = profiles_root(&user_data_dir);
+            let config = ConfigStore::open(&user_data_dir)?;
+            let typed = config.typed();
+            let warnings: Vec<String> = config
+                .warning()
+                .map(|w| vec![w.to_string()])
+                .unwrap_or_default();
+            let browsers = detect_browsers();
+            let browser = pick_browser(&typed.browser_preference, &typed.custom_browser_path);
+            let manager = BrowserManager::new(profiles.clone());
+            let state = AppState {
+                config: Mutex::new(config),
+                manager: Mutex::new(manager),
+                browsers: Mutex::new(browsers),
+                browser: Mutex::new(browser),
+                shortcut_issues: Mutex::new(Vec::new()),
+                drag_base: Mutex::new(None),
+                warnings: Mutex::new(warnings),
+                auto_sync_started: AtomicBool::new(false),
+                sync_lock: Mutex::new(()),
+                user_data_dir,
+                profiles_root: profiles,
+            };
+            app.manage(state);
+
+            let handle = app.handle().clone();
+            apply_panel_bounds(&handle, &typed)?;
+            let state_ref = handle.state::<AppState>();
+            sync_panel_geometry(&handle, &state_ref)?;
+            if let Some(win) = handle.get_webview_window("panel") {
+                win.show()?;
+                #[cfg(windows)]
+                {
+                    let hwnd = window_hwnd(&win);
+                    if hwnd != 0 {
+                        w32::make_tool_window(hwnd, false);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            get_app_info,
+            save_config,
+            probe_shortcut,
+            shortcut_issues,
+            set_pane_ai,
+            set_layout,
+            pane_rects,
+            pane_occlude,
+            instance_action,
+            open_settings,
+            check_update,
+            get_update_state,
+            panel_toggle,
+            panel_hide,
+            panel_drag_start,
+            panel_drag_move,
+            panel_drag_end,
+            mouse_passthrough,
+            sync_instances,
+            open_path,
+            open_external,
+            get_cache_stats,
+            clear_cache,
+            set_always_on_top,
+            get_diagnostics,
+            copy_text,
+            test_proxy,
+            get_version,
+        ])
+        .build(tauri::generate_context!())
+        .expect("构建 AIQuad Tauri 应用失败");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            {
+                let state = app_handle.state::<AppState>();
+                if let Ok(mut manager) = state.manager.lock() {
+                    let _ = manager.shutdown_all_blocking(4000);
+                };
+            };
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_roundtrip_vector() {
+        assert_eq!(base64_encode(b"AIQuad"), "QUlRdWFk");
+        assert_eq!(base64_encode("你好".as_bytes()), "5L2g5aW9");
+    }
+
+    #[test]
+    fn parses_url_targets() {
+        assert_eq!(
+            parse_url_host_port("https://example.com/a"),
+            Some(("example.com".into(), 443))
+        );
+        assert_eq!(
+            parse_url_host_port("http://127.0.0.1:8080/"),
+            Some(("127.0.0.1".into(), 8080))
+        );
+    }
+}

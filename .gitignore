@@ -33,3 +33,7 @@ scripts/diag-out-*.zip
 __pycache__/
 .DS_Store
 Thumbs.db
+
+# Rust / Tauri 构建产物
+target/
+src-tauri/gen/

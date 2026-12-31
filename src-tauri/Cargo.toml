@@ -1,0 +1,39 @@
+[package]
+name = "aiquad-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "AIQuad Tauri 2 shell PoC"
+
+[lib]
+name = "aiquad_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "aiquad"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+aiquad-browser = { path = "../crates/aiquad-browser" }
+aiquad-core = { path = "../crates/aiquad-core" }
+aiquad-diagnostics = { path = "../crates/aiquad-diagnostics" }
+aiquad-win32 = { path = "../crates/aiquad-win32" }
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+# Tauri 2.11.5 对子 crate 使用 caret 范围，Cargo 重新解析时会拉到 API 不兼容的
+# 2.12 runtime / 2.10 utils。这里显式锁定同一发布批次，Cargo.lock 只是第二道保险。
+tauri-codegen = "=2.6.3"
+tauri-macros = "=2.6.3"
+tauri-runtime = "=2.11.3"
+tauri-runtime-wry = { version = "=2.11.4", default-features = false }
+tauri-utils = "=2.9.3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation"] }

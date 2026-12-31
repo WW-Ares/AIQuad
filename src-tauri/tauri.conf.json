@@ -1,0 +1,38 @@
+{
+  "productName": "AIQuad",
+  "version": "0.4.19",
+  "identifier": "com.aiquad.app",
+  "build": {
+    "frontendDist": "../src/renderer"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "panel",
+        "url": "main.html",
+        "title": "AIQuad",
+        "width": 420,
+        "height": 900,
+        "minWidth": 320,
+        "minHeight": 420,
+        "resizable": false,
+        "maximizable": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focus": false
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["../src/renderer/icon.ico"],
+    "license": "GPL-2.0",
+    "shortDescription": "AIQuad Tauri 2 shell PoC"
+  }
+}

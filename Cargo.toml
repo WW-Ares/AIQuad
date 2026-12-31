@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+  "src-tauri",
+  "crates/aiquad-core",
+  "crates/aiquad-browser",
+  "crates/aiquad-win32",
+  "crates/aiquad-diagnostics",
+]
+default-members = ["src-tauri"]
+
+[workspace.package]
+version = "0.4.19"
+edition = "2021"
+license = "GPL-2.0"
+authors = ["WW-Ares, Codex and AI collaborators"]
+repository = "https://github.com/WW-Ares/AIQuad"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+dirs = "6"
+tauri = { version = "=2.11.5" }
+tauri-build = "=2.6.3"
+winreg = "0.55"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }

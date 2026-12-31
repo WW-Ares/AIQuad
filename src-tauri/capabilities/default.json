@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "AIQuad Tauri PoC core permissions",
+  "windows": ["panel", "settings"],
+  "permissions": ["core:default"]
+}
