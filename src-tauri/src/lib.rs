@@ -1,15 +1,13 @@
 mod shortcuts;
+mod startup;
 mod tray;
 
 use std::collections::HashMap;
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 
-use aiquad_browser::proxy::resolve_proxy_server;
 use aiquad_browser::{detect_browsers, pick_browser, BrowserInfo, BrowserManager, PanelGeometry};
 use aiquad_core::{default_user_data_dir, profiles_root, AppConfig, ConfigStore, PaneRect, Rect};
 use aiquad_diagnostics::{build_diagnostics_value, clear_profile_cache, scan_profile_cache};
@@ -30,12 +28,13 @@ pub struct AppState {
     pub(crate) shortcut_issues: Mutex<Vec<Value>>,
     pub(crate) registered_shortcuts: Mutex<HashMap<u32, String>>,
     pub(crate) shutdown_once: AtomicBool,
+    _instance_guard: Option<Arc<w32::SingleInstanceGuard>>,
     drag_base: Mutex<Option<(i32, i32, f64)>>,
     warnings: Mutex<Vec<String>>,
     auto_sync_started: AtomicBool,
     sync_lock: Mutex<()>,
     user_data_dir: PathBuf,
-    profiles_root: PathBuf,
+    pub(crate) profiles_root: PathBuf,
 }
 
 pub(crate) fn lock_err() -> String {
@@ -168,7 +167,7 @@ fn spawn_sync_instances(app: AppHandle) {
     });
 }
 
-fn show_panel(app: &AppHandle) -> Result<(), String> {
+pub(crate) fn show_panel(app: &AppHandle) -> Result<(), String> {
     let win = app
         .get_webview_window("panel")
         .ok_or_else(|| "找不到面板窗口".to_string())?;
@@ -239,6 +238,7 @@ fn get_app_info(app: AppHandle, state: State<AppState>) -> Result<Value, String>
 #[tauri::command]
 fn save_config(patch: Value, app: AppHandle, state: State<AppState>) -> Result<Value, String> {
     let shortcuts_changed = patch.get("shortcuts").is_some();
+    let auto_start_changed = patch.get("autoStart").is_some();
     let (before, next_value, after) = {
         let mut store = state.config.lock().map_err(|_| lock_err())?;
         let before = store.typed();
@@ -282,6 +282,9 @@ fn save_config(patch: Value, app: AppHandle, state: State<AppState>) -> Result<V
 
     if before.hide_tray != after.hide_tray {
         tray::set_visible(&app, !after.hide_tray);
+    }
+    if auto_start_changed || before.auto_start != after.auto_start {
+        startup::apply_autostart(after.auto_start);
     }
 
     let issues = if shortcuts_changed {
@@ -735,77 +738,11 @@ fn copy_text(text: String) -> Result<(), String> {
 
 #[tauri::command]
 fn test_proxy(proxy: Value, url: String) -> Value {
-    let started = Instant::now();
     let parsed = serde_json::from_value::<aiquad_core::ProxyConfig>(proxy).ok();
-    let target = parsed
-        .as_ref()
-        .and_then(resolve_proxy_server)
-        .map(|p| (p.host, p.port.parse::<u16>().unwrap_or(0)))
-        .or_else(|| parse_url_host_port(&url))
-        .unwrap_or_default();
-    if target.0.is_empty() || target.1 == 0 {
-        return json!({
-            "ok": false,
-            "ms": started.elapsed().as_millis(),
-            "error": "代理地址或测试 URL 无效"
-        });
-    }
-    let addr_text = format!("{}:{}", target.0, target.1);
-    let result = addr_text
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())
-        .and_then(|mut addrs| {
-            addrs
-                .next()
-                .ok_or_else(|| "地址无法解析".to_string())
-                .and_then(|addr| {
-                    TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                })
-        });
-    match result {
-        Ok(()) => json!({
-            "ok": true,
-            "ms": started.elapsed().as_millis(),
-            "via": addr_text,
-            "detail": "TCP 连接成功（Tauri PoC 基础探测）"
-        }),
-        Err(err) => json!({
-            "ok": false,
-            "ms": started.elapsed().as_millis(),
-            "via": addr_text,
-            "error": err
-        }),
-    }
+    let result = aiquad_browser::proxy::test_proxy(parsed.as_ref(), &url);
+    serde_json::to_value(result)
+        .unwrap_or_else(|_| json!({ "ok": false, "ms": 0, "error": "代理探测结果序列化失败" }))
 }
-
-fn parse_url_host_port(url: &str) -> Option<(String, u16)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let default_port = if scheme.eq_ignore_ascii_case("https") {
-        443
-    } else {
-        80
-    };
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if host_port.starts_with('[') {
-        let end = host_port.find(']')?;
-        let host = host_port[1..end].to_string();
-        let port = host_port[end + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(default_port);
-        return Some((host, port));
-    }
-    if let Some((host, port)) = host_port.rsplit_once(':') {
-        if let Ok(port) = port.parse::<u16>() {
-            return Some((host.to_string(), port));
-        }
-    }
-    Some((host_port.to_string(), default_port))
-}
-
 #[tauri::command]
 fn get_version() -> &'static str {
     APP_VERSION
@@ -835,28 +772,72 @@ pub fn self_test() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+fn stable_lock_key(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 pub fn run() {
+    let user_data_dir = default_user_data_dir();
+    let lock_key = stable_lock_key(&user_data_dir.to_string_lossy().to_lowercase());
+    let mutex_name = format!("Local\\AIQuad.Desktop.{lock_key:016x}");
+    let event_name = format!("Local\\AIQuad.Desktop.{lock_key:016x}.wake");
+
+    let instance_guard: Option<Arc<w32::SingleInstanceGuard>> =
+        match w32::acquire_single_instance(&mutex_name, &event_name) {
+            Ok(Some(guard)) => Some(Arc::new(guard)),
+            Ok(None) => {
+                w32::activate_window("Tauri Window", "AIQuad");
+                return;
+            }
+            Err(err) => {
+                eprintln!("[startup] 单实例锁不可用，继续启动：{err}");
+                None
+            }
+        };
+
+    let config_store = match ConfigStore::open(&user_data_dir) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("[startup] 读取配置失败，无法启动：{err}");
+            return;
+        }
+    };
+    let config = Mutex::new(config_store);
+    let _ = startup::refresh_system_proxy_snapshot(&config);
+    startup::run_startup_gate_if_needed(&config, instance_guard.as_deref());
+
+    let guard_for_watcher = instance_guard.clone();
     let app = tauri::Builder::default()
-        .setup(|app| {
-            let user_data_dir = default_user_data_dir();
-            let profiles = profiles_root(&user_data_dir);
-            let config = ConfigStore::open(&user_data_dir)?;
-            let typed = config.typed();
-            let warnings: Vec<String> = config
-                .warning()
-                .map(|w| vec![w.to_string()])
-                .unwrap_or_default();
+        .setup(move |app| {
+            let (typed, warnings) = {
+                let store = config
+                    .lock()
+                    .map_err(|_| std::io::Error::other("配置锁已损坏"))?;
+                let typed = store.typed();
+                let warnings = store
+                    .warning()
+                    .map(|warning| vec![warning.to_string()])
+                    .unwrap_or_default();
+                (typed, warnings)
+            };
             let browsers = detect_browsers();
             let browser = pick_browser(&typed.browser_preference, &typed.custom_browser_path);
+            let profiles = profiles_root(&user_data_dir);
             let manager = BrowserManager::new(profiles.clone());
             let state = AppState {
-                config: Mutex::new(config),
+                config,
                 manager: Mutex::new(manager),
                 browsers: Mutex::new(browsers),
                 browser: Mutex::new(browser),
                 shortcut_issues: Mutex::new(Vec::new()),
                 registered_shortcuts: Mutex::new(HashMap::new()),
                 shutdown_once: AtomicBool::new(false),
+                _instance_guard: instance_guard,
                 drag_base: Mutex::new(None),
                 warnings: Mutex::new(warnings),
                 auto_sync_started: AtomicBool::new(false),
@@ -885,6 +866,20 @@ pub fn run() {
             let _ = shortcuts::register_shortcuts(&handle, &state_ref);
             if let Err(err) = tray::build_tray(&handle, &typed) {
                 eprintln!("[tray] 托盘图标初始化失败（其余功能继续）：{err}");
+            }
+            startup::apply_autostart(typed.auto_start);
+            startup::spawn_auto_cache_cleanup(handle.clone());
+
+            if let Some(guard) = guard_for_watcher {
+                let app_for_watcher = handle.clone();
+                std::thread::spawn(move || loop {
+                    if guard.wait_wake(250) {
+                        let app = app_for_watcher.clone();
+                        std::thread::spawn(move || {
+                            let _ = show_panel(&app);
+                        });
+                    }
+                });
             }
             Ok(())
         })
@@ -927,10 +922,13 @@ pub fn run() {
             shortcuts::unregister_all(app_handle);
             shortcuts::shutdown_browsers_once(app_handle);
             w32::uninstall_panel_hook();
+            {
+                let state = app_handle.state::<AppState>();
+                startup::cleanup_on_exit(&state.config, &state.profiles_root);
+            };
         }
     });
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -942,14 +940,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_url_targets() {
-        assert_eq!(
-            parse_url_host_port("https://example.com/a"),
-            Some(("example.com".into(), 443))
-        );
-        assert_eq!(
-            parse_url_host_port("http://127.0.0.1:8080/"),
-            Some(("127.0.0.1".into(), 8080))
-        );
+    fn invalid_proxy_target_returns_error() {
+        let result = test_proxy(Value::Null, "file:///tmp/x".into());
+        assert_eq!(result["ok"], false);
+        assert!(result["error"].as_str().unwrap_or("").contains("不合法"));
     }
 }

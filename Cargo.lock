@@ -74,6 +74,7 @@ dependencies = [
  "tauri-runtime-wry",
  "tauri-utils",
  "windows",
+ "winreg 0.55.0",
 ]
 
 [[package]]

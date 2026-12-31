@@ -37,3 +37,4 @@ tauri-utils = "=2.9.3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_Foundation"] }
+winreg.workspace = true

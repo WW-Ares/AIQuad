@@ -74,12 +74,16 @@ mod windows_impl {
 
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT,
+        WAIT_OBJECT_0, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_OR,
     };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        CreateEventW, CreateMutexW, GetExitCodeProcess, OpenProcess, SetEvent, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -214,6 +218,98 @@ mod windows_impl {
 
     pub fn unregister_hotkey(raw: isize, id: u32) -> bool {
         raw != 0 && unsafe { UnregisterHotKey(hwnd(raw), id as i32) != 0 }
+    }
+    pub struct SingleInstanceGuard {
+        mutex: isize,
+        event: isize,
+    }
+
+    impl SingleInstanceGuard {
+        /// 阻塞等待“第二个实例请求显示窗口”事件；返回 true 表示被唤醒。
+        pub fn wait_wake(&self, timeout_ms: u32) -> bool {
+            if self.event == 0 {
+                return false;
+            }
+            unsafe { WaitForSingleObject(self.event as _, timeout_ms) == WAIT_OBJECT_0 }
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.event != 0 {
+                    CloseHandle(self.event as _);
+                }
+                if self.mutex != 0 {
+                    CloseHandle(self.mutex as _);
+                }
+            }
+        }
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// 获取单实例锁；已经被同一个用户数据目录的实例占用时返回 None，并唤醒那个实例。
+    pub fn acquire_single_instance(
+        mutex_name: &str,
+        event_name: &str,
+    ) -> Result<Option<SingleInstanceGuard>, String> {
+        let mutex_name_w = wide(mutex_name);
+        let event_name_w = wide(event_name);
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name_w.as_ptr()) };
+        if event.is_null() {
+            return Err(format!(
+                "CreateEventW 失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name_w.as_ptr()) };
+        let create_error = unsafe { GetLastError() };
+        if mutex.is_null() {
+            unsafe {
+                CloseHandle(event);
+            }
+            return Err(format!(
+                "CreateMutexW 失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        if create_error == ERROR_ALREADY_EXISTS {
+            unsafe {
+                SetEvent(event);
+                CloseHandle(event);
+                CloseHandle(mutex);
+            }
+            return Ok(None);
+        }
+
+        Ok(Some(SingleInstanceGuard {
+            mutex: mutex as isize,
+            event: event as isize,
+        }))
+    }
+
+    /// 第二个实例抢锁失败时，尽量把已经存在的主窗口拉到前台；没有窗口也安全返回。
+    pub fn activate_window(class: &str, title: &str) -> bool {
+        let class_w = wide(class);
+        let title_w = wide(title);
+        let h = unsafe { wm::FindWindowW(class_w.as_ptr(), title_w.as_ptr()) };
+        if h.is_null() {
+            return false;
+        }
+        unsafe {
+            wm::ShowWindow(h, wm::SW_SHOW);
+            wm::BringWindowToTop(h);
+            wm::SetForegroundWindow(h);
+        }
+        true
     }
     pub fn is_window(raw: isize) -> bool {
         raw != 0 && unsafe { wm::IsWindow(hwnd(raw)) != 0 }
@@ -616,6 +712,25 @@ mod fallback {
         false
     }
 
+    #[derive(Clone, Debug, Default)]
+    pub struct SingleInstanceGuard;
+
+    impl SingleInstanceGuard {
+        pub fn wait_wake(&self, _timeout_ms: u32) -> bool {
+            false
+        }
+    }
+
+    pub fn acquire_single_instance(
+        _mutex_name: &str,
+        _event_name: &str,
+    ) -> Result<Option<SingleInstanceGuard>, String> {
+        Ok(Some(SingleInstanceGuard))
+    }
+
+    pub fn activate_window(_class: &str, _title: &str) -> bool {
+        false
+    }
     pub fn is_window(_: isize) -> bool {
         false
     }
@@ -675,6 +790,25 @@ pub use fallback::*;
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_signals_wake_and_releases_on_drop() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mutex = format!("Local\\AIQuad.Test.Mutex.{}-{stamp}", std::process::id());
+        let event = format!("Local\\AIQuad.Test.Event.{}-{stamp}", std::process::id());
+
+        let first = acquire_single_instance(&mutex, &event)
+            .unwrap()
+            .expect("first instance should acquire lock");
+        assert!(acquire_single_instance(&mutex, &event).unwrap().is_none());
+        assert!(first.wait_wake(500));
+
+        drop(first);
+        assert!(acquire_single_instance(&mutex, &event).unwrap().is_some());
+    }
     #[test]
     fn atomic_write_replaces_existing_file() {
         let dir = std::env::temp_dir().join(format!(

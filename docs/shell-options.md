@@ -1,6 +1,6 @@
 # AIQuad 外壳方案评估（2026-12-30）
 
-> 2026-12-31 更新：M1 Tauri 2 PoC 已在 `rust-migration` 分支完成并实测：NSIS 安装包 2.46 MB（release 单文件 10.27 MB）；私有工作集约 85–91 MB（`WorkingSetPrivate`），与 Electron 0.4.19 的约 93 MB 同级，未出现数量级下降。完整数据、缺口和决策建议见 [rust-migration-plan.md](rust-migration-plan.md)。
+> 2026-12-31 更新：M1 Tauri 2 PoC 已在 `rust-migration` 分支完成并实测：NSIS 安装包 2.50 MB（release 单文件 10.46 MB）；私有工作集约 85–91 MB（`WorkingSetPrivate`），与 Electron 0.4.19 的约 93 MB 同级，未出现数量级下降。完整数据、缺口和决策建议见 [rust-migration-plan.md](rust-migration-plan.md)。
 
 > 结论先行：**如果硬目标是“安装包显著变小 + 空闲外壳内存显著降低”，Electron 外壳已经到上限，必须换外壳；但不建议换掉“真实 Chrome/Edge 页面”这条主线。** 推荐优先评估 **Tauri 2（Rust 后端 + 现有 HTML/CSS/JS UI）**；如果团队更偏 C#，**WPF/WinUI 3** 是可行替代。全 Rust 原生 UI 只在极致体积/内存目标下考虑。
 
