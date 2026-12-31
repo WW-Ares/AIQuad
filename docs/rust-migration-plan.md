@@ -5,7 +5,7 @@
 ## 1. 结论先行
 
 - **技术路线保持不变**：Tauri 2 + Rust 后端 + 现有 HTML/CSS/JS 前端；AI 页面继续由真实 Chrome / Edge 承载，绝不改成 WebView2。
-- **安装包目标已达成**：M2 重建后的 NSIS 安装包 **2.59 MB**，release 单文件 `aiquad.exe` **10.76 MB**（Electron 0.4.19 Setup 约 99 MB），且已嵌入渲染页、托盘图标、设置页和 GPL-2.0 许可证页。
+- **安装包目标已达成**：M2 重建后的 NSIS 安装包 **2.60 MB**，release 单文件 `aiquad.exe` **10.82 MB**（Electron 0.4.19 Setup 约 99 MB），且已嵌入渲染页、托盘图标、设置页和 GPL-2.0 许可证页。
 - **空闲内存目标需要重新定义口径**：
   - 若看进程私有工作集（`WorkingSetPrivate`，最能代表真正独占的物理内存），Tauri 面板约 **85–91 MB**，低于 Electron 0.4.19 的约 **93 MB**，但差距没有数量级。
   - 若按此前报告口径直接累加 `WorkingSet64`，WebView2 会重复计算多个进程共享的 DLL 页面，Tauri 约 **373–376 MB**，Electron 约 **389 MB**，同样没有数量级下降。
@@ -99,12 +99,12 @@ Tauri 2.11.5 发布时依赖 `tauri-runtime-wry 2.11.4`、`tauri-runtime 2.11.3`
 | 项目 | 实测 |
 |---|---:|
 | Tauri debug `aiquad.exe` | 15.97 MB |
-| Tauri release `aiquad.exe`（M2：看门狗、CDP 自愈、日志与启动门） | **10.76 MB** |
-| Tauri NSIS Setup `AIQuad_0.4.19_x64-setup.exe`（含 GPL-2.0 许可证页） | **2.59 MB** |
+| Tauri release `aiquad.exe`（M2：看门狗、CDP 自愈、日志与启动门） | **10.82 MB** |
+| Tauri NSIS Setup `AIQuad_0.4.19_x64-setup.exe`（含 GPL-2.0 许可证页） | **2.60 MB** |
 | Electron 0.4.19 Setup（基线参考） | 约 99 MB |
 | Electron `app.asar`（基线参考） | 约 3.7 MB |
 
-`aiquad.exe` 已包含渲染资源，未带 WebView2 Runtime。NSIS 安装包使用 Tauri 默认的 `downloadBootstrapper` 模式：安装包本体 2.59 MB，目标机器缺少 WebView2 时由安装器联网下载 Evergreen bootstrapper；如果要求完全离线安装，可改为 `embedBootstrapper` 或离线运行时（体积会相应增加）。
+`aiquad.exe` 已包含渲染资源，未带 WebView2 Runtime。NSIS 安装包使用 Tauri 默认的 `downloadBootstrapper` 模式：安装包本体 2.60 MB，目标机器缺少 WebView2 时由安装器联网下载 Evergreen bootstrapper；如果要求完全离线安装，可改为 `embedBootstrapper` 或离线运行时（体积会相应增加）。
 
 ### 4.3 外壳内存（面板单独运行，浏览器页面另计）
 
@@ -136,7 +136,9 @@ Tauri 2.11.5 发布时依赖 `tauri-runtime-wry 2.11.4`、`tauri-runtime 2.11.3`
 
 1. **自动更新通道**：Tauri updater 使用自己的清单和签名公钥，与现有 `latest.yml` / `electron-updater` 不兼容。当前分支保留更新入口占位，必须在正式切换前单独确认迁移版本和更新通道。
 2. **代码签名**：本机没有发布证书，未进行真实签名；需要在 CI/发布环境配置证书后签名。
-3. **剩余人工回归**：中文 IME 组合输入、真实附件 OLE 拖放、NSIS 安装/卸载/覆盖升级。这些项目涉及真实输入法状态或现有安装目录，未在隔离目录内强行模拟。
+3. **覆盖安装后的旧 Electron 清理**：本轮覆盖安装成功，但安装目录仍保留旧 Electron 运行库，注册表里同时存在 Tauri 与 Electron 两个卸载项；正式发布前需要确定“干净卸载旧版”或安装器自动清理策略。
+4. **剩余人工回归**：中文 IME 组合输入、真实附件 OLE 拖放、NSIS 干净安装/卸载/后续版本覆盖升级。这些项目涉及真实输入法状态或现有安装目录，未在隔离目录内强行模拟。
+
 ## 6. 验证命令
 
 ```powershell

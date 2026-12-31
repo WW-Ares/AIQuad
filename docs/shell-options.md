@@ -1,6 +1,6 @@
 # AIQuad 外壳方案评估（2026-12-30）
 
-> 2026-12-31 更新：`rust-migration` 分支已完成 M1 PoC 与 M2 稳定性补齐：NSIS 安装包 **2.59 MB**（含 GPL-2.0 许可证页），release 单文件 **10.76 MB**；私有工作集约 85–91 MB（`WorkingSetPrivate`），与 Electron 0.4.19 的约 93 MB 同级，未出现数量级下降。Win32 看门狗/区域重施/CDP 自愈/GPU 降级/日志诊断与关机链路已在第二屏实测，详见 [rust-migration-plan.md](rust-migration-plan.md) 与 [rust-m2-verification.md](rust-m2-verification.md)。
+> 2026-12-31 更新：`rust-migration` 分支已完成 M1 PoC 与 M2 稳定性补齐：NSIS 安装包 **2.60 MB**（含 GPL-2.0 许可证页），release 单文件 **10.82 MB**；私有工作集约 85–91 MB（`WorkingSetPrivate`），与 Electron 0.4.19 的约 93 MB 同级，未出现数量级下降。Win32 看门狗/区域重施/CDP 自愈/GPU 降级/日志诊断与关机链路已在第二屏实测，详见 [rust-migration-plan.md](rust-migration-plan.md) 与 [rust-m2-verification.md](rust-m2-verification.md)。
 
 > 结论先行：**如果硬目标是“安装包显著变小 + 空闲外壳内存显著降低”，Electron 外壳已经到上限，必须换外壳；但不建议换掉“真实 Chrome/Edge 页面”这条主线。** 推荐优先评估 **Tauri 2（Rust 后端 + 现有 HTML/CSS/JS UI）**；如果团队更偏 C#，**WPF/WinUI 3** 是可行替代。全 Rust 原生 UI 只在极致体积/内存目标下考虑。
 
@@ -31,7 +31,7 @@
 | 方案 | 安装包 | 空闲外壳内存 | 优点 | 代价/风险 | 结论 |
 |---|---:|---:|---|---|---|
 | Electron + 持续优化（当前） | ~95–105 MB | ~300–450 MB | 现有代码/UI/Win32/更新链路全部保留；风险最低 | 无法显著降低安装包和空闲内存 | 当前版本继续用；不满足硬性瘦身目标 |
-| Tauri 2 + Rust 后端 + WebView2 UI | **实测 2.59 MB** | **实测私有约 85–91 MB** | 安装包数量级下降；可复用现有 HTML/CSS/JS；Rust 适合 Win32/进程监管 | 主进程已迁移；WebView2 仍是 Chromium；更新通道、签名、IME/拖放/安装升级仍需发布前确认 | **当前推荐；M2 已实测** |
+| Tauri 2 + Rust 后端 + WebView2 UI | **实测 2.60 MB** | **实测私有约 85–91 MB** | 安装包数量级下降；可复用现有 HTML/CSS/JS；Rust 适合 Win32/进程监管 | 主进程已迁移；WebView2 仍是 Chromium；更新通道、签名、IME/拖放/安装升级仍需发布前确认 | **当前推荐；M2 已实测** |
 | WPF / WinUI 3 | 约 10–40 MB（取决于自包含/依赖运行时） | 约 60–150 MB | Windows 原生、C#/XAML 成熟；不依赖 WebView2 也可做 UI | 要重写面板/设置页/动画/托盘/快捷键/更新；XAML 开发成本高 | 团队偏 C# 时的替代方案 |
 | 纯 Rust 原生 UI（egui/Slint/Win32） | 约 5–15 MB | 约 20–60 MB | 体积和外壳内存最小；单 exe 友好 | UI 质感、中文输入法、无障碍、动画、设置页成本最高 | 只在极致轻量目标下考虑 |
 | 仅 Rust sidecar / N-API 原生模块 | 基本不变 | 基本不变 | 可替换 Win32/进程监管，提升可靠性；不用重写 UI | 对安装包/空闲内存没有实质帮助；多一套双语言工程 | 不作为瘦身方案；可作为可靠性增强 |

@@ -60,8 +60,8 @@
 - **代码签名**：本机没有可用证书，未进行真实签名；需要在发布环境配置证书后再打正式安装包。
 ## 7. Release 构建与许可证
 
-- `target\release\aiquad.exe`：**10.76 MB**（11,279,872 字节）。
-- `target\release\bundle\nsis\AIQuad_0.4.19_x64-setup.exe`：**2.59 MB**（2,720,077 字节）。
+- `target\release\aiquad.exe`：**10.82 MB**（11,345,408 字节）。
+- `target\release\bundle\nsis\AIQuad_0.4.19_x64-setup.exe`：**2.60 MB**（2,730,941 字节，SHA-256 `D49AB52E47653764BDFC96137A567449889163E895DAF023AC3D6298C9BDF2DB`）。
 - `bundle.licenseFile` 指向根目录 `LICENSE`；生成的 `target\release\nsis\x64\installer.nsi` 已包含 `MUI_PAGE_LICENSE`，证明 GPL-2.0 许可证页随 NSIS 安装包生效。
 - release 二进制在第二屏隔离目录再次实测：拖动、置顶切换、2 格窗口落位、区域挖洞、真实命中测试、第二实例唤醒、普通退出和进程零残留均通过。
 ## 8. 覆盖安装后 UI 修复（2026-12-31）
