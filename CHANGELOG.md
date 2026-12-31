@@ -24,6 +24,18 @@ boilerplate 里维护）。
 取材：`node scripts/release-notes.js --since auto`（把区间内的旧条目原样倒到 `build/release-draft-<版本>.md`），
 合并写回本条目后再 `node scripts/release-notes.js <版本>` 生成发布页说明。
 
+## [0.4.19] - 2026-12-31
+
+**修复 Windows 关机时 Chrome 未完成 Cookie 落盘，导致 GPT / Gemini / Grok 等依赖 Cookie 的站点掉登录。**
+
+### 修复
+
+- 根因是 Windows 关机时 Electron 的 `will-quit` 不保证触发；0.4.18 的关机处理只发 `WM_CLOSE` 就立即返回，Windows 可能在 Chrome 把内存中的 Cookie 写回 SQLite 前终止浏览器。
+- 现在 `session-end` 会发 `WM_CLOSE` 后同步等待浏览器进程退出，最多 4 秒，让 Cookie 正常落盘；超时才强杀兜底。
+- DeepSeek 的登录态主要在 `localStorage`，所以之前不受影响；GPT / Gemini / Grok 等 Cookie 站点会受此问题影响。
+- 已用隔离 Chrome 实测：正常 `WM_CLOSE` 等待退出可把 Cookie 写入 `Cookies` 数据库；直接强杀则不会写入。
+
+---
 ## [0.4.18] - 2026-12-30
 
 **许可证改为 GPL-2.0，补齐 Profile/登录态与关机落盘可靠性，并增加后台分格休眠/节流与诊断能力。**

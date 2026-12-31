@@ -2568,6 +2568,47 @@ export class InstanceManager {
     }
   }
 
+  /**
+   * 同步版 shutdownAll，专供 Windows session-end 使用。
+   *
+   * Windows 关机时 Electron 的 will-quit 不保证触发；只发 WM_CLOSE 然后立刻返回，
+   * Windows 会在 Chrome 把内存里的 Cookie 写回 Cookies SQLite 之前终止它。
+   * 这里同步等最多 timeoutMs，让浏览器走完正常退出流程。
+   */
+  shutdownAllBlocking(timeoutMs = 4000) {
+    const pids: number[] = []
+    if (this.shared) pids.push(this.shared.pid)
+    for (const inst of this.instances.values()) {
+      if (!inst.shared && inst.pid) pids.push(inst.pid)
+    }
+    const unique = [...new Set(pids.filter((p) => p > 0))]
+    this.killAll()
+    if (!unique.length) return
+
+    const block = (ms: number) => {
+      try {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+      }
+      catch {
+        const until = Date.now() + ms
+        while (Date.now() < until) {}
+      }
+    }
+
+    const start = Date.now()
+    while (Date.now() - start < timeoutMs) {
+      if (unique.every((p) => !pidAlive(p))) {
+        console.log(`[instance] Windows 关机：浏览器已优雅退出（${Date.now() - start}ms）`)
+        return
+      }
+      block(100)
+    }
+
+    console.warn(`[instance] Windows 关机：浏览器 ${unique.length} 个进程在 ${timeoutMs}ms 内未退出，进入强杀兜底`)
+    for (const p of unique) {
+      try { process.kill(p) } catch {}
+    }
+  }
   openProfileDir(paneId: string) {
     const inst = this.instances.get(paneId)
     if (inst) return inst.profileDir

@@ -25,10 +25,10 @@ let isQuitting = false
 
 /**
  * Windows 关机/注销时，Electron 的 before-quit / will-quit 不保证触发。
- * 这里只做两件安全的事：
- * - query-session-end：解冻后台休眠的浏览器，让 Chrome 能自己处理系统关机消息；
- * - session-end：补发 WM_CLOSE，尽量让浏览器走优雅退出（不 preventDefault，不拖住关机）。
+ * - query-session-end：解冻后台休眠的浏览器，让 Chrome 能处理系统关机消息；
+ * - session-end：发 WM_CLOSE 后同步等待浏览器退出（最多 4 秒），确保 Cookie 落盘。
  */
+let windowsSessionEndShutdown = false
 function attachWindowsSessionEnd(win: BrowserWindow) {
   win.on('query-session-end', () => {
     if (!manager) return
@@ -36,10 +36,12 @@ function attachWindowsSessionEnd(win: BrowserWindow) {
     manager.resumeAll()
   })
   win.on('session-end', () => {
-    if (!manager) return
-    console.log('[shutdown] Windows session-end：关闭浏览器窗口')
+    if (!manager || windowsSessionEndShutdown) return
+    windowsSessionEndShutdown = true
+    console.log('[shutdown] Windows session-end：优雅关闭浏览器（最多等待 4s 落盘）')
     manager.resumeAll()
-    manager.killAll()
+    manager.shutdownAllBlocking(4000)
+    console.log('[shutdown] Windows session-end：浏览器关闭流程结束')
   })
 }
 
