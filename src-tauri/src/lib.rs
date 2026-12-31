@@ -307,6 +307,9 @@ async fn save_config(
         if let Some(win) = app.get_webview_window("panel") {
             let _ = win.set_always_on_top(after.always_on_top);
         }
+        if let Some(win) = app.get_webview_window("settings") {
+            let _ = win.set_always_on_top(after.always_on_top);
+        }
         sync_panel_geometry(&app, &state)?;
     }
 
@@ -532,7 +535,16 @@ async fn instance_action(
 }
 
 pub(crate) async fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    let topmost = {
+        let state = app.state::<AppState>();
+        state
+            .config
+            .lock()
+            .map(|store| store.typed().always_on_top)
+            .unwrap_or(true)
+    };
     if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.set_always_on_top(topmost);
         let _ = win.show();
         let _ = win.set_focus();
         return Ok(());
@@ -547,9 +559,13 @@ pub(crate) async fn open_settings_window(app: AppHandle) -> Result<(), String> {
 
     let win = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
         .title("AIQuad 设置")
-        .inner_size(800.0, 760.0)
-        .min_inner_size(680.0, 560.0)
+        .inner_size(800.0, 720.0)
+        .min_inner_size(660.0, 520.0)
         .resizable(true)
+        .decorations(false)
+        .shadow(false)
+        .background_color(tauri::utils::config::Color(0x15, 0x18, 0x1f, 0xff))
+        .always_on_top(topmost)
         .visible(false)
         .build()
         .map_err(|e| e.to_string())?;
@@ -558,10 +574,10 @@ pub(crate) async fn open_settings_window(app: AppHandle) -> Result<(), String> {
         let scale = m.scale_factor().max(0.1);
         let area = m.work_area();
         let w = ((800.0 * scale).round() as u32)
-            .max(((680.0 * scale).round() as u32).min(area.size.width))
+            .max(((660.0 * scale).round() as u32).min(area.size.width))
             .min(area.size.width);
-        let h = ((760.0 * scale).round() as u32)
-            .max(((560.0 * scale).round() as u32).min(area.size.height))
+        let h = ((720.0 * scale).round() as u32)
+            .max(((520.0 * scale).round() as u32).min(area.size.height))
             .min(area.size.height);
         let x = area.position.x + area.size.width.saturating_sub(w) as i32 / 2;
         let y = area.position.y + area.size.height.saturating_sub(h) as i32 / 2;
@@ -572,6 +588,26 @@ pub(crate) async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     win.show().map_err(|e| e.to_string())?;
     let _ = win.set_focus();
     Ok(())
+}
+
+#[tauri::command]
+fn settings_window_action(action: String, app: AppHandle) -> Result<(), String> {
+    let win = app
+        .get_webview_window("settings")
+        .ok_or_else(|| "找不到设置窗口".to_string())?;
+    match action.as_str() {
+        "drag" => win.start_dragging().map_err(|e| e.to_string()),
+        "minimize" => win.minimize().map_err(|e| e.to_string()),
+        "toggle-maximize" => {
+            if win.is_maximized().unwrap_or(false) {
+                win.unmaximize().map_err(|e| e.to_string())
+            } else {
+                win.maximize().map_err(|e| e.to_string())
+            }
+        }
+        "close" => win.close().map_err(|e| e.to_string()),
+        _ => Err(format!("未知窗口操作：{action}")),
+    }
 }
 
 #[tauri::command]
@@ -707,6 +743,9 @@ async fn set_always_on_top(
             .map_err(|e| e.to_string())?
     };
     if let Some(win) = app.get_webview_window("panel") {
+        let _ = win.set_always_on_top(value);
+    }
+    if let Some(win) = app.get_webview_window("settings") {
         let _ = win.set_always_on_top(value);
     }
     sync_panel_geometry(&app, &state)?;
@@ -1050,6 +1089,7 @@ pub fn run() {
             pane_occlude,
             instance_action,
             open_settings,
+            settings_window_action,
             check_update,
             get_update_state,
             panel_toggle,

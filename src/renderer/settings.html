@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="settings-doc">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
   <title>设置 · AIQuad</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
-<body>
+<body class="settings-body">
   <!--
     设置页的信息架构（2026-09-15 重构，做法照搬 WSight 的设置面板）。
 
@@ -43,6 +43,12 @@
       </div>
       <!-- 全页自动保存，没有「保存」按钮：这一条就是唯一的落盘回执 -->
       <span class="result" id="save-result"></span>
+      <!-- 仅 Tauri 无边框设置窗口显示；Electron 版保留系统 titleBarOverlay -->
+      <div class="st-win-controls" aria-label="窗口控制">
+        <button type="button" class="st-win-btn" id="st-win-min" title="最小化">−</button>
+        <button type="button" class="st-win-btn" id="st-win-max" title="最大化 / 还原">□</button>
+        <button type="button" class="st-win-btn close" id="st-win-close" title="关闭">×</button>
+      </div>
     </header>
 
     <div class="st-body">
@@ -496,5 +502,6 @@
   <script src="bridge.js"></script>
   <script src="shortcut-capture.js"></script>
   <script src="settings.js"></script>
+  <script src="tauri-window-chrome.js"></script>
 </body>
 </html>

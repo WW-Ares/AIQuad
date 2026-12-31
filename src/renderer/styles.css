@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --panel-bg: #15181f;
   --pane-bg: #22262f;
   --pane-empty: #1b1f27;
@@ -66,6 +67,13 @@ html, body {
   overflow: hidden;
   user-select: none;
   cursor: default;
+}
+
+/* 设置页是独立的不透明窗口；不能沿用面板的透明底，否则 WebView2 默认白底会在
+   卡片间隙、圆角和控件周围露出一圈“白框”。 */
+html.settings-doc,
+body.settings-body {
+  background: var(--panel-bg);
 }
 
 /* ---------------- 面板外壳 ---------------- */
@@ -459,6 +467,7 @@ kbd {
   display: flex;
   flex-direction: column;
   height: 100%;
+  background: var(--panel-bg);
   user-select: text;
   /* 弱到只做"背景信息"的那一档颜色，比 --text-dim 再退一级 */
   --fg-faint: #6e7889;
@@ -508,6 +517,33 @@ kbd {
 /* 这条里全是文字，没有可点的东西，所以整条留作拖动区（要放按钮时记得给按钮
    `-webkit-app-region: none`，不然点它等于拖窗口） */
 
+/* Tauri 版设置窗口无原生标题栏：只在 Tauri（bridge.js 注入 tauri-shell）显示自绘按钮。 */
+.st-win-controls {
+  display: none;
+  flex: 0 0 auto;
+  align-self: stretch;
+  align-items: stretch;
+  margin-left: 8px;
+}
+.tauri-shell .st-win-controls { display: flex; }
+.tauri-shell .st-head {
+  padding-right: 0;
+  -webkit-app-region: no-drag;
+}
+.tauri-shell .st-head .result { margin-left: auto; }
+.st-win-btn {
+  width: 44px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: default;
+}
+.st-win-btn:hover { background: var(--hover); color: var(--text); }
+.st-win-btn.close:hover { background: #c42b1c; color: #fff; }
 .st-brand {
   display: flex;
   align-items: center;

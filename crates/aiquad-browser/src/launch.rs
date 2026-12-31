@@ -26,6 +26,8 @@ const FALLBACK_INSETS: w32::Insets = w32::Insets {
     bottom: 8,
 };
 const PANE_RADIUS: i32 = 5;
+/// 面板窗口需要为胶囊阴影额外放开的 DIP 范围（CSS box-shadow 最大外扩约 15px）。
+const SELECTOR_PANEL_PAD_DIP: f64 = 18.0;
 const LAUNCH_WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
 const SETTLE_OFFSETS_MS: [u64; 4] = [40, 120, 320, 800];
 const CLAIM_AUDIT_INTERVAL: Duration = Duration::from_secs(30);
@@ -275,8 +277,8 @@ fn compute_pane_layout(
     panel: PanelGeometry,
     rect: &PaneRect,
     insets: w32::Insets,
-    occluded: bool,
-    hole: Option<Rect>,
+    _occluded: bool,
+    _hole: Option<Rect>,
 ) -> Option<PaneLayout> {
     let scale = panel.scale.max(0.1);
     let page_x = panel.x + (rect.x as f64 * scale).round() as i32;
@@ -289,33 +291,11 @@ fn compute_pane_layout(
     let w = (page_w + insets.left + insets.right).max(1);
     let h = (page_h + insets.top + insets.bottom).max(1);
 
-    let mut holes: Vec<w32::Rect> = Vec::new();
-    if let Some(anchor) = rect.anchor {
-        let aw = (anchor.width as f64 * scale).round() as i32;
-        let ah = (anchor.height as f64 * scale).round() as i32;
-        if aw >= 2 && ah >= 2 {
-            holes.push(w32::Rect {
-                x: insets.left + (anchor.x as f64 * scale).round() as i32,
-                y: insets.top + (anchor.y as f64 * scale).round() as i32,
-                width: aw,
-                height: ah,
-            });
-        }
-    }
-    if occluded {
-        if let Some(hole) = hole {
-            let hw = (hole.width as f64 * scale).round() as i32;
-            let hh = (hole.height as f64 * scale).round() as i32;
-            if hw >= 2 && hh >= 2 {
-                holes.push(w32::Rect {
-                    x: insets.left + (hole.x as f64 * scale).round() as i32,
-                    y: insets.top + (hole.y as f64 * scale).round() as i32,
-                    width: hw,
-                    height: hh,
-                });
-            }
-        }
-    }
+    // 浏览器窗口保持完整页面区域，不能在胶囊/菜单下面挖矩形洞。
+    // 面板窗口已经通过 SetWindowRgn 只放开胶囊（含阴影 padding）和整窗菜单区；
+    // 浏览器页面继续在下方绘制，圆角边缘和 box-shadow 才能自然合成，
+    // 否则矩形洞口会露出桌面/背板，看起来就是“矩形阴影”。
+    let holes: Vec<w32::Rect> = Vec::new();
 
     Some(PaneLayout {
         window: w32::Rect {
@@ -658,12 +638,21 @@ impl BrowserManager {
                 let aw = (a.width as f64 * scale).round() as i32;
                 let ah = (a.height as f64 * scale).round() as i32;
                 if aw >= 2 && ah >= 2 {
-                    widgets.push(w32::Rect {
-                        x: x + (a.x as f64 * scale).round() as i32,
-                        y: y + (a.y as f64 * scale).round() as i32,
-                        width: aw,
-                        height: ah,
-                    });
+                    let pad = (SELECTOR_PANEL_PAD_DIP * scale).round() as i32;
+                    let rx = x + (a.x as f64 * scale).round() as i32 - pad;
+                    let ry = y + (a.y as f64 * scale).round() as i32 - pad;
+                    let right = (rx + aw + pad * 2).min(panel.width);
+                    let bottom = (ry + ah + pad * 2).min(panel.height);
+                    let left = rx.max(0);
+                    let top = ry.max(0);
+                    if right > left && bottom > top {
+                        widgets.push(w32::Rect {
+                            x: left,
+                            y: top,
+                            width: right - left,
+                            height: bottom - top,
+                        });
+                    }
                 }
             }
         }
@@ -2095,7 +2084,7 @@ mod tests {
     }
 
     #[test]
-    fn pane_layout_scales_insets_anchor_and_doc_hole() {
+    fn pane_layout_scales_insets_and_keeps_browser_page_whole() {
         let panel = PanelGeometry {
             x: 100,
             y: 50,
@@ -2134,11 +2123,7 @@ mod tests {
         assert_eq!(layout.region.base.y, 90);
         assert_eq!(layout.region.base.width, 500);
         assert_eq!(layout.region.base.height, 375);
-        assert_eq!(layout.region.holes.len(), 1);
-        assert_eq!(layout.region.holes[0].x, 19);
-        assert_eq!(layout.region.holes[0].y, 115);
-        assert_eq!(layout.region.holes[0].width, 125);
-        assert_eq!(layout.region.holes[0].height, 50);
+        assert!(layout.region.holes.is_empty());
     }
 
     #[test]

@@ -12,6 +12,8 @@
     console.error('[bridge] 未检测到 Tauri 全局 API；请确认 tauri.conf.json 开启了 withGlobalTauri')
     return
   }
+  // 页面级外壳标记：Electron 版不会走到这里，CSS 因此可以只给 Tauri 启用自绘标题栏控件。
+  document.documentElement.classList.add('tauri-shell')
 
   const invoke = tauri.core.invoke
   const PUSH_CHANNELS = [
@@ -46,6 +48,7 @@
     panelDragStart: () => invoke('panel_drag_start'),
     panelDragMove: (dx, dy) => invoke('panel_drag_move', { dx, dy }),
     panelDragEnd: () => invoke('panel_drag_end'),
+    settingsWindowAction: (action) => invoke('settings_window_action', { action }),
     mousePassthrough: (through) => invoke('mouse_passthrough', { through }),
     syncInstances: () => invoke('sync_instances'),
     testProxy: (proxy, url) => invoke('test_proxy', { proxy, url }),
